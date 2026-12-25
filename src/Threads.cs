@@ -14,7 +14,9 @@ namespace Sidekick;
 public partial class MainWindow
 {
     private readonly DispatcherTimer watchTimer = new() { Interval = TimeSpan.FromSeconds(3) };
+    private readonly DispatcherTimer catalogTimer = new() { Interval = TimeSpan.FromSeconds(30) };
     private readonly CancellationTokenSource lifetime = new();
+    private readonly SwitchCoordinator coordinator = new();
     private readonly Attention feed = new();
     private readonly FollowPolicy policy = new();
     private readonly HashSet<string> pins = new();
@@ -22,8 +24,8 @@ public partial class MainWindow
     private ThreadRow[] sidebar = [], catalog = [];
     private ThreadRow[] rows = [];
     private ThreadRow? Selected => sidebar.FirstOrDefault(r => r.Active);
-    private bool observing, switching, stale = true, backgroundBlocked, designer;
-    private long revision, nextServer, nextDiscussion, noticeUntil;
+    private bool observing, switching, refreshingCatalog, stale = true, catalogStale, designer;
+    private long revision, nextServer, nextDiscussion, noticeUntil, quietUntil;
     private string? threadMessage, notice, detail, latest, sourceTitle;
     private CancellationTokenSource? switchToken, connection;
     private T3Monitor? server;
@@ -48,21 +50,26 @@ public partial class MainWindow
         PreviousButton.Content = Art.Arrow(false);
         NextButton.Content = Art.Arrow(true);
         ShowTab(ThreadsTab);
+        InitializeBridge(check);
         if (check) return;
         watchTimer.Tick += (_, _) => _ = ObserveAsync();
         watchTimer.Start();
+        catalogTimer.Tick += (_, _) => _ = RefreshCatalogAsync();
+        catalogTimer.Start();
         Dispatcher.InvokeAsync(() => _ = ObserveAsync(), DispatcherPriority.Background);
     }
     private void CloseThreads()
     {
         watchTimer.Stop();
+        catalogTimer.Stop();
+        CloseBridge();
         lifetime.Cancel(); CancelSwitch();
         connection?.Cancel();
         if (server != null) _ = server.DisposeAsync();
     }
     private void ShowTab(object sender)
     {
-        foreach (var (tab, panel) in new (Button, FrameworkElement)[] { (ThreadsTab, ThreadsPanel), (InboxTab, InboxPanel), (ControlsTab, SettingsPanel), (TestTab, TestsPanel) })
+        foreach (var (tab, panel) in new (Button, FrameworkElement)[] { (ThreadsTab, ThreadsPanel), (InboxTab, InboxPanel), (PhoneTab, PhonePanel), (ControlsTab, SettingsPanel), (TestTab, TestsPanel) })
         {
             panel.Visibility = sender == tab ? Visibility.Visible : Visibility.Collapsed;
             tab.Foreground = sender == tab ? Art.Lime : Art.Muted;
@@ -70,6 +77,7 @@ public partial class MainWindow
         Counts.Visibility = sender == TestTab ? Visibility.Visible : Visibility.Collapsed;
         WatchStatus.Visibility = sender != TestTab ? Visibility.Visible : Visibility.Collapsed;
         if (sender == InboxTab) InboxTab.Content = "Inbox";
+        if (sender == PhoneTab) RefreshBridgeUi();
         RenderRows();
     }
     private void SaveWatch()
@@ -141,16 +149,22 @@ public partial class MainWindow
     }
     private void Merge()
     {
-        var all = catalog.ToLookup(r => r.Key);
-        rows = sidebar.Select(s => all[s.Key].Count() == 1 && Pinned(s) ? all[s.Key].First() with { Active = s.Active } : s)
-            .Concat(catalog.Where(c => !sidebar.Any(s => s.Key == c.Key))).ToArray();
+        rows = Attention.MergeRows(sidebar, catalog, Pinned);
+    }
+
+    private void ResumeSwitchClick(object sender, RoutedEventArgs e)
+    {
+        coordinator.ClearFocusBlock();
+        threadMessage = "Background switching resumed.";
+        RenderRows();
+        PaintCaption();
     }
 
     private async void Navigate(int delta, string? key = null, bool automatic = false)
     {
         if (closed || test != null || moving) return;
         if (run.Listening) { Status.Text = "Finish the mic test before switching."; return; }
-        if (backgroundBlocked) { Status.Text = "Switching paused after T3 took focus."; return; }
+        if (coordinator.FocusBlocked) { Status.Text = "Switching paused after T3 took focus."; RenderRows(); return; }
         if (!automatic) policy.Manual(Now);
         if (switching)
         {
@@ -164,28 +178,40 @@ public partial class MainWindow
         var token = switchToken.Token;
         try
         {
-            var after = await Task.Run(() => Sidebar.Switch(delta, key, null, token), token);
-            if (token.IsCancellationRequested) return;
-            sidebar = after;
-            stale = false;
-            Merge();
-            threadMessage = null;
-            if (Selected is { } current)
+            var caller = automatic ? SwitchCaller.Follow : SwitchCaller.Overlay;
+            var res = await coordinator.SwitchAsync(
+                caller,
+                delta,
+                key,
+                null,
+                after => Dispatcher.InvokeAsync(() =>
+                {
+                    if (closed) return;
+                    sidebar = after;
+                    stale = false;
+                    revision++;
+                    Merge();
+                }).Task,
+                token);
+
+            if (closed || token.IsCancellationRequested) return;
+            if (res.Outcome is SwitchOutcome.Switched or SwitchOutcome.AlreadyActive)
             {
-                int index = Array.IndexOf(sidebar, current);
-                Announce(current.Title, $"{index + 1} of {sidebar.Length}  ·  {current.Project}", 2400);
-                AssistProtocol.SetPropW(Native.Handle(this), "Sidekick.Thread.Index", index + 1);
+                threadMessage = null;
+                if (Selected is { } current)
+                {
+                    int index = Array.IndexOf(sidebar, current);
+                    Announce(current.Title, $"{index + 1} of {sidebar.Length}  ·  {current.Project}", 2400);
+                    AssistProtocol.SetPropW(Native.Handle(this), "Sidekick.Thread.Index", index + 1);
+                }
+                RenderRows(); PaintCaption();
             }
-            RenderRows(); PaintCaption();
-        }
-        catch (OperationCanceledException) { }
-        catch (Exception ex)
-        {
-            if (closed) return;
-            if (ex is FocusChangedException) backgroundBlocked = true;
-            threadMessage = ex is InvalidOperationException ? ex.Message : "T3 sidebar changed. Try again.";
-            Announce("Couldn’t switch", threadMessage);
-            PaintCaption();
+            else if (res.Outcome != SwitchOutcome.T3Foreground)
+            {
+                threadMessage = res.Error ?? "T3 sidebar changed. Try again.";
+                Announce("Couldn’t switch", threadMessage);
+                RenderRows(); PaintCaption();
+            }
         }
         finally
         {
@@ -198,6 +224,41 @@ public partial class MainWindow
             }
         }
     }
+
+    private async Task RefreshCatalogAsync()
+    {
+        if (closed || refreshingCatalog || server is not { } remote || connection == null) return;
+        refreshingCatalog = true;
+        try
+        {
+            using var deadline = CancellationTokenSource.CreateLinkedTokenSource(connection.Token);
+            deadline.CancelAfter(8500);
+            var latestCatalog = await remote.Catalog(deadline.Token);
+            if (closed || server != remote) return;
+            catalog = latestCatalog;
+            catalogStale = false;
+            Merge();
+            RenderRows();
+        }
+        catch (OperationCanceledException) when (closed || connection == null) { }
+        catch (Exception ex)
+        {
+            if (server != remote) return;
+            if (T3Monitor.IsAuthRevokedException(ex))
+            {
+                Disconnect("Read authorization revoked. Reconnect in Threads.");
+            }
+            else
+            {
+                catalogStale = true;
+            }
+        }
+        finally
+        {
+            refreshingCatalog = false;
+        }
+    }
+
     private async Task ObserveAsync()
     {
         if (closed || observing || switching || test != null || moving) return;
@@ -208,12 +269,18 @@ public partial class MainWindow
             var ct = lifetime.Token;
             try
             {
-                var snapshot = await Task.Run(() => Sidebar.Snapshot(ct), ct);
+                await coordinator.SnapshotAsync(
+                    snapshot => Dispatcher.InvokeAsync(() =>
+                    {
+                        if (closed || revision != start) return;
+                        var before = Selected?.Key;
+                        sidebar = snapshot;
+                        stale = false;
+                        if (before != null && before != Selected?.Key) policy.Manual(Now);
+                    }).Task,
+                    ct,
+                    nonBlocking: true);
                 if (closed || revision != start) return;
-                var before = Selected?.Key;
-                sidebar = snapshot;
-                stale = false;
-                if (before != null && before != Selected?.Key) policy.Manual(Now);
             }
             catch (OperationCanceledException) { return; }
             catch (Exception) { if (revision != start) return; stale = true; sidebar = []; }
@@ -232,20 +299,30 @@ public partial class MainWindow
                         await slots.WaitAsync(deadline.Token);
                         try { updated[i] = await remote.Check(r, deadline.Token); } finally { slots.Release(); }
                     }));
-                    if (server == remote) catalog = updated;
+                    if (server == remote) { catalog = updated; catalogStale = false; }
                 }
-                catch (Exception) { if (server == remote) Disconnect("Read connection lost. Reconnect in Threads."); }
+                catch (Exception ex)
+                {
+                    if (server == remote)
+                    {
+                        if (T3Monitor.IsAuthRevokedException(ex))
+                            Disconnect("Read authorization revoked. Reconnect in Threads.");
+                        else
+                            catalogStale = true;
+                    }
+                }
             }
             if (closed || revision != start) return;
             Merge();
+            bool quiet = quietUntil > Now;
             var important = feed.Observe(rows.Where(r => pins.Count == 0 ? sidebar.Any(s => s.Key == r.Key) : Pinned(r)));
             if (important != null)
             {
                 if (!InboxPanel.IsVisible) InboxTab.Content = "Inbox •";
-                if (run.Active && !run.Listening) Announce(important.Title, important.Status + "  ·  " + important.Project);
-                if (important.NeedsAttention && prefs.Follow && run.Active) policy.Offer(important.Key, false, Now);
+                if (!quiet && run.Active && !run.Listening) Announce(important.Title, important.Status + "  ·  " + important.Project);
+                if (!quiet && important.NeedsAttention && prefs.Follow && run.Active) policy.Offer(important.Key, false, Now);
             }
-            if (prefs.Follow && run.Active && prefs.Source is string source && Now >= nextDiscussion)
+            if (!quiet && prefs.Follow && run.Active && prefs.Source is string source && Now >= nextDiscussion)
             {
                 nextDiscussion = Now + 9000;
                 try
@@ -268,7 +345,7 @@ public partial class MainWindow
             if (closed || revision != start) return;
             RenderRows();
             PaintCaption();
-            var follow = policy.Take(Now, prefs.Follow && run.Active && !run.Listening && !stale && !switching && !IsActive && !Sidebar.IsForeground());
+            var follow = policy.Take(Now, !quiet && prefs.Follow && run.Active && !run.Listening && !stale && !switching && !IsActive && !Sidebar.IsForeground());
             if (follow is { } target && target.Key != Selected?.Key &&
                 sidebar.Any(r => r.Key == target.Key) && (target.Discussion || rows.Any(r => r.Key == target.Key && r.NeedsAttention)))
                 Navigate(0, target.Key, true);
@@ -314,7 +391,8 @@ public partial class MainWindow
     private void RenderRows()
     {
         if (closed) return;
-        WatchStatus.Text = stale ? "Sidebar offline" : $"{sidebar.Length} in T3   ·   {pins.Count}/5 pinned";
+        ResumeSwitchButton.Visibility = coordinator.FocusBlocked ? Visibility.Visible : Visibility.Collapsed;
+        WatchStatus.Text = stale ? "Sidebar offline" : $"{sidebar.Length} in T3   ·   {pins.Count}/5 pinned" + (catalogStale ? "   ·   Catalog stale" : "");
         SearchHint.Visibility = Filter.Text.Length == 0 ? Visibility.Visible : Visibility.Hidden;
         SourceName.Text = prefs.Source == null ? "" : sourceTitle ?? "Linked discussion";
         SourceName.ToolTip = sourceTitle;
