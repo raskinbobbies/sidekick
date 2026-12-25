@@ -4,6 +4,7 @@ using System.Diagnostics;
 using System.IO;
 using System.Linq;
 using System.Net;
+using System.Net.Http;
 using System.Net.Sockets;
 using System.Text;
 using System.Text.Json;
@@ -15,10 +16,37 @@ using ModelContextProtocol.Protocol;
 
 namespace Sidekick;
 
+internal sealed record ThreadMessage(string Role, string Text);
+
+internal sealed record ThreadDetail(
+    string Id,
+    string Title,
+    string Status,
+    bool WaitingForInput,
+    int PendingRequestCount,
+    string? LatestRunId,
+    ThreadMessage[] Messages);
+
 // Optional, explicitly authorized local read connection. No persistent tokens.
 // The desktop sidebar is the source of truth for order and selection.
 internal sealed class T3Monitor(McpClient client, string environment) : IAsyncDisposable
 {
+    public string EnvironmentId => environment;
+
+    // Classifies both HTTP 401/403 and T3Monitor's single-shot OAuth re-auth callback guard
+    // as authorization revocation (so transient network timeouts back off instead of disconnecting).
+    internal static bool IsAuthRevokedException(Exception ex)
+    {
+        for (var cur = ex; cur != null; cur = cur.InnerException)
+        {
+            if (cur is HttpRequestException hre && hre.StatusCode is HttpStatusCode.Unauthorized or HttpStatusCode.Forbidden)
+                return true;
+            if (cur is InvalidOperationException ioe &&
+                ioe.Message.Contains("Reconnect in settings.", StringComparison.Ordinal))
+                return true;
+        }
+        return false;
+    }
     internal static async Task<T3Monitor> Connect(CancellationToken cancel)
     {
         var home = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".t3", "userdata");
@@ -130,5 +158,66 @@ internal sealed class T3Monitor(McpClient client, string environment) : IAsyncDi
         var row = Decode(result.GetProperty("thread"), pin.Project, environment);
         return row?.Id == pin.Id ? row : throw new InvalidDataException();
     }
+
+    public async Task<ThreadDetail> ReadThreadAsync(string threadId, int maxMessages, int maxChars, CancellationToken ct)
+    {
+        if (string.IsNullOrWhiteSpace(threadId)) throw new ArgumentException("Missing threadId.", nameof(threadId));
+        int boundedMessages = Math.Clamp(maxMessages, 1, 5);
+        int boundedChars = Math.Clamp(maxChars, 100, 2000);
+        var result = await Read("t3_thread_read", new()
+        {
+            { "threadId", threadId },
+            { "limit", boundedMessages },
+            { "runLimit", 2 },
+            { "maxCharsPerItem", boundedChars }
+        }, ct);
+
+        return ParseThreadDetail(result, threadId, boundedMessages, boundedChars);
+    }
+
+    internal static ThreadDetail ParseThreadDetail(JsonElement result, string expectedThreadId, int maxMessages, int maxChars)
+    {
+        var thread = result.GetProperty("thread");
+        if (Str(thread, "parentThreadId") != null ||
+            (thread.TryGetProperty("archived", out var arch) && arch.ValueKind == JsonValueKind.True))
+            throw new InvalidDataException("Thread is archived or a subagent.");
+
+        var id = Str(thread, "threadId") ?? expectedThreadId;
+        var title = Str(thread, "title") ?? "Untitled";
+        var status = Str(thread, "status") ?? "";
+        var latestRunId = Str(thread, "latestRunId");
+        int pendingCount = thread.TryGetProperty("pendingRequestCount", out var p) && p.ValueKind == JsonValueKind.Number
+            ? p.GetInt32()
+            : 0;
+        bool waiting = (thread.TryGetProperty("waitingForInput", out var w) && w.ValueKind == JsonValueKind.True) || pendingCount > 0;
+
+        var list = new List<ThreadMessage>();
+        JsonElement itemsEl = default;
+        bool hasItems = (result.TryGetProperty("messages", out itemsEl) || result.TryGetProperty("items", out itemsEl))
+                        && itemsEl.ValueKind == JsonValueKind.Array;
+        int remaining = maxChars;
+        if (hasItems)
+        {
+            foreach (var item in itemsEl.EnumerateArray())
+            {
+                if (list.Count >= maxMessages || remaining <= 0) break;
+                var role = Str(item, "role") ?? Str(item, "kind") ?? "message";
+                var text = Str(item, "text") ?? Str(item, "content") ?? "";
+                if (string.IsNullOrWhiteSpace(text)) continue;
+                text = TruncateClean(text, remaining);
+                remaining -= text.Length;
+                list.Add(new(role, text));
+            }
+        }
+        return new(id, title, status, waiting, pendingCount, latestRunId, list.ToArray());
+    }
+
+    internal static string TruncateClean(string text, int maxChars)
+    {
+        if (text.Length <= maxChars) return text;
+        if (maxChars <= 16) return text[..Math.Max(0, maxChars)];
+        return text[..(maxChars - 14)] + "...[truncated]";
+    }
+
     public ValueTask DisposeAsync() => client.DisposeAsync();
 }

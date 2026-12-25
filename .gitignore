@@ -19,3 +19,17 @@ threads.png
 # Local planning notes and review history
 /ARCHITECTURE.md
 /COUNCIL.md
+
+# Local voice server (Python / MLX)
+local-voice/.venv/
+local-voice/m0_benchmark_result.json
+**/__pycache__/
+**/.pytest_cache/
+*.pyc
+
+# iOS / SwiftPM build artifacts
+ios/.build/
+ios/**/.build/
+ios/**/.swiftpm/
+DerivedData/
+*.xcuserstate

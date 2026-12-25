@@ -32,27 +32,74 @@ internal sealed record WatchPreferences(bool Follow = true, string[]? Pins = nul
         catch (Exception e) when (e is IOException or UnauthorizedAccessException) { return false; }
     }
 }
-internal sealed record Notice(ThreadRow Row, DateTime When);
+internal sealed record Notice(ThreadRow Row, DateTime When, long EventId = 0);
 internal sealed class Attention
 {
     private readonly Dictionary<string, ThreadRow> previous = new();
+    private long nextEventId;
     public readonly List<Notice> Inbox = new();
-    public ThreadRow? Observe(IEnumerable<ThreadRow> rows)
+
+    public static ThreadRow[] MergeRows(ThreadRow[] sidebar, ThreadRow[] catalog, Func<ThreadRow, bool> isPinned)
     {
-        ThreadRow? lead = null;
+        var all = catalog.ToLookup(r => r.Key);
+        return sidebar.Select(s =>
+        {
+            if (all[s.Key].Count() != 1) return s;
+            var c = all[s.Key].First();
+            // Pinned rows receive active MCP refreshes; unpinned rows keep live 3s UIA status
+            // authoritative while attaching catalog identity metadata for read_thread.
+            return isPinned(s)
+                ? c with { Active = s.Active }
+                : s with { Id = c.Id, EnvironmentId = c.EnvironmentId, Run = c.Run };
+        }).Concat(catalog.Where(c => !sidebar.Any(s => s.Key == c.Key))).ToArray();
+    }
+
+    public Notice[] ObserveAll(IEnumerable<ThreadRow> rows)
+    {
+        var emitted = new List<Notice>();
         foreach (var group in rows.GroupBy(r => r.Identity))
         {
             if (group.Count() != 1) continue;
             var row = group.First();
-            previous.TryGetValue(row.Identity, out var before);
+            ThreadRow? before = null;
+            if (!previous.TryGetValue(row.Identity, out before))
+            {
+                // Migrate baseline cleanly when a row gains or loses an MCP Id on connect/disconnect.
+                if (row.Id != null && previous.Remove(row.Key, out var byKey))
+                {
+                    before = byKey;
+                }
+                else if (row.Id == null)
+                {
+                    var match = previous.FirstOrDefault(kv => kv.Value.Key == row.Key && kv.Value.Id != null);
+                    if (match.Key != null)
+                    {
+                        previous.Remove(match.Key);
+                        before = match.Value;
+                    }
+                }
+            }
+
             previous[row.Identity] = row;
             if (row.Status == "No status") continue;
-            if (before?.Status == row.Status && before.Run == row.Run) continue;
+            if (before?.Status == row.Status && (before.Run == row.Run || (before.Run == null && !row.NeedsAttention))) continue;
             if (!row.NeedsAttention && (before == null || row.Status is not ("Done" or "Cancelled" or "Interrupted" or "Stopped"))) continue;
-            Inbox.Insert(0, new(row, DateTime.Now));
+
+            var notice = new Notice(row, DateTime.Now, ++nextEventId);
+            Inbox.Insert(0, notice);
             if (Inbox.Count > 50) Inbox.RemoveAt(50);
-            // Existing requests belong in the baseline inbox, never an automatic switch.
-            if (before != null && (lead == null || row.NeedsAttention && !lead.NeedsAttention)) lead = row;
+            if (before != null) emitted.Add(notice);
+        }
+        return emitted.ToArray();
+    }
+
+    public ThreadRow? Observe(IEnumerable<ThreadRow> rows)
+    {
+        ThreadRow? lead = null;
+        foreach (var notice in ObserveAll(rows))
+        {
+            var row = notice.Row;
+            if (lead == null || (row.NeedsAttention && !lead.NeedsAttention)) lead = row;
         }
         return lead;
     }

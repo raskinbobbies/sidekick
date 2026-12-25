@@ -35,3 +35,21 @@ jobs:
         run: dotnet test Sidekick.slnx -c Release --no-build
       - name: Check Windows packaging
         run: ./scripts/package.ps1
+
+  macos:
+    name: macOS Swift and local-voice tests
+    runs-on: macos-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410f45735637011cf # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Run SidekickCore Swift tests
+        run: swift test --package-path ios/SidekickCore
+      - name: Build iOS SidekickApp (Simulator)
+        run: xcodebuild -project ios/SidekickApp/SidekickApp.xcodeproj -scheme SidekickApp -destination 'generic/platform=iOS Simulator' CODE_SIGNING_ALLOWED=NO build
+      - name: Run local-voice Python unit tests
+        run: |
+          python3 -m venv .venv-ci
+          .venv-ci/bin/pip install --quiet pytest
+          PYTHONPATH=local-voice .venv-ci/bin/pytest local-voice/tests -q

@@ -55,15 +55,7 @@ internal static class Sidebar
     [DllImport("user32.dll")] private static extern bool IsWindowVisible(nint hwnd);
     [DllImport("user32.dll")] private static extern uint GetWindowThreadProcessId(nint hwnd, out int pid);
 
-    public static bool IsForeground()
-    {
-        GetWindowThreadProcessId(Native.GetForegroundWindow(), out int pid);
-        try { using var p = Process.GetProcessById(pid); return p.ProcessName is "T3 Code" or "T3 Code (Beta)"; }
-        catch (ArgumentException) { return true; }
-        catch (InvalidOperationException) { return true; }
-    }
-
-    private static nint Desktop()
+    internal static HashSet<int> T3ProcessIds()
     {
         var processes = new HashSet<int>();
         using var self = Process.GetCurrentProcess();
@@ -75,6 +67,23 @@ internal static class Sidebar
                 catch (InvalidOperationException) { }
             }
         }
+        return processes;
+    }
+
+    // Never open or query the foreground process handle directly (elevated/anti-cheat games
+    // like MapleStory can throw Win32Exception/InvalidOperationException). Match against T3's own PIDs.
+    internal static bool IsForegroundPid(int foregroundPid, IReadOnlySet<int> t3Pids)
+        => foregroundPid > 0 && t3Pids.Contains(foregroundPid);
+
+    public static bool IsForeground()
+    {
+        GetWindowThreadProcessId(Native.GetForegroundWindow(), out int pid);
+        return IsForegroundPid(pid, T3ProcessIds());
+    }
+
+    private static nint Desktop()
+    {
+        var processes = T3ProcessIds();
         nint result = 0;
         EnumWindows((h, _) =>
         {
