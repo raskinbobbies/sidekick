@@ -189,8 +189,10 @@ public sealed class BridgeTests
 
             // read_thread wraps untrusted content and escapes closing tag
             var readReply = await SendWsRpcAsync(ws, new { id = "2", action = "read_thread", args = new { handle = h2, consumerMode = "ui" } });
-            Assert.Contains("<untrusted_thread_content>", readReply);
-            Assert.Contains("[/untrusted_thread_content]", readReply);
+            using var readDoc = JsonDocument.Parse(readReply);
+            var msgText = readDoc.RootElement.GetProperty("messages")[0].GetProperty("text").GetString()!;
+            Assert.Contains("<untrusted_thread_content>", msgText);
+            Assert.Contains("[/untrusted_thread_content]", msgText);
 
             // Cloud mode without consent is rejected
             var cloudDenied = await SendWsRpcAsync(ws, new { id = "3", action = "read_thread", args = new { handle = h2, consumerMode = "cloud_voice" } });
