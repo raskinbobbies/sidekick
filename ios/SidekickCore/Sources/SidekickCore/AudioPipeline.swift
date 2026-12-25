@@ -104,6 +104,7 @@ public final class SidekickAudioPipeline {
     public var onCaptureMetrics: ((AudioMetrics, Bool) -> Void)?
     public var onCapturePCM: ((Data) -> Void)?
     public var onCapturePCM16k: ((Data) -> Void)?
+    public var onCapturePCM24k: ((Data) -> Void)?
 
     public init() {}
 
@@ -145,7 +146,7 @@ public final class SidekickAudioPipeline {
             let stalled = self.watchdog.observe(metrics: metrics)
             self.onCaptureMetrics?(metrics, stalled)
 
-            if self.onCapturePCM != nil || self.onCapturePCM16k != nil {
+            if self.onCapturePCM != nil || self.onCapturePCM16k != nil || self.onCapturePCM24k != nil {
                 if let onCapturePCM = self.onCapturePCM {
                     onCapturePCM(Self.encodeFloatToPCM16(samples))
                 }
@@ -153,6 +154,12 @@ public final class SidekickAudioPipeline {
                     let resampled = Self.downsampleLinear(samples, fromRate: inputFormat.sampleRate, toRate: 16000.0)
                     if !resampled.isEmpty {
                         onCapturePCM16k(Self.encodeFloatToPCM16(resampled))
+                    }
+                }
+                if let onCapturePCM24k = self.onCapturePCM24k {
+                    let resampled24 = Self.downsampleLinear(samples, fromRate: inputFormat.sampleRate, toRate: 24000.0)
+                    if !resampled24.isEmpty {
+                        onCapturePCM24k(Self.encodeFloatToPCM16(resampled24))
                     }
                 }
             }

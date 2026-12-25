@@ -26,6 +26,8 @@ internal interface IBridgeHost
     Task<BridgeReadThreadResult> ReadThreadAsync(HandleTarget target, string consumerMode, int maxMessages, int maxChars, CancellationToken ct);
     Task<SwitchResult> SwitchThreadAsync(HandleTarget target, CancellationToken ct);
     void SetQuietMode(int minutes);
+    Task<RealtimeSessionMintResult> MintCloudRealtimeSessionAsync(string deviceId, CancellationToken ct);
+    void OnDeviceDisconnected(string deviceId);
 }
 
 internal sealed record BridgeReadThreadResult(
@@ -93,6 +95,7 @@ internal sealed class BridgeServer : IAsyncDisposable
     public async Task RevokeDeviceAsync(string deviceId)
     {
         auth.RevokeDevice(deviceId);
+        host.OnDeviceDisconnected(deviceId);
         if (activeSockets.TryRemove(deviceId, out var sockets))
         {
             var payload = Encoding.UTF8.GetBytes("{\"type\":\"bridge.revoked\",\"reason\":\"revoked_by_user\"}");
@@ -182,6 +185,46 @@ internal sealed class BridgeServer : IAsyncDisposable
                 if (req.Method == "POST" && req.Path == "/pair")
                 {
                     await HandlePairAsync(ssl, req, preCt).ConfigureAwait(false);
+                    return;
+                }
+
+                if (req.Method == "POST" && req.Path == "/realtime/session")
+                {
+                    req.Headers.TryGetValue("authorization", out var authHeader);
+                    var deviceId = auth.ValidateBearerHeader(authHeader);
+                    if (deviceId == null)
+                    {
+                        await WriteHttpResponseAsync(ssl, 401, "Unauthorized", "{\"ok\":false,\"error\":\"unauthorized\"}", preCt).ConfigureAwait(false);
+                        return;
+                    }
+                    // Release pre-auth slot while contacting OpenAI (bounded by HttpClient timeout).
+                    preAuthSockets.Release();
+                    holdingPreAuth = false;
+                    var mint = await host.MintCloudRealtimeSessionAsync(deviceId, serverCt).ConfigureAwait(false);
+                    if (!mint.Ok)
+                    {
+                        var reason = mint.StatusCode switch
+                        {
+                            400 => "Bad Request",
+                            403 => "Forbidden",
+                            429 => "Too Many Requests",
+                            504 => "Gateway Timeout",
+                            _ => "Bad Gateway"
+                        };
+                        var errJson = JsonSerializer.Serialize(new { ok = false, error = mint.Error ?? "mint_failed" });
+                        await WriteHttpResponseAsync(ssl, mint.StatusCode, reason, errJson, serverCt).ConfigureAwait(false);
+                        return;
+                    }
+                    var okJson = JsonSerializer.Serialize(new
+                    {
+                        ok = true,
+                        clientSecret = mint.ClientSecret,
+                        expiresAt = mint.ExpiresAtUnix,
+                        model = mint.Model,
+                        voice = mint.Voice,
+                        wsUrl = mint.WsUrl
+                    });
+                    await WriteHttpResponseAsync(ssl, 200, "OK", okJson, serverCt).ConfigureAwait(false);
                     return;
                 }
 
@@ -329,7 +372,11 @@ internal sealed class BridgeServer : IAsyncDisposable
         finally
         {
             bag.TryRemove(connId, out _);
-            if (bag.IsEmpty) activeSockets.TryRemove(deviceId, out _);
+            if (bag.IsEmpty)
+            {
+                activeSockets.TryRemove(deviceId, out _);
+                host.OnDeviceDisconnected(deviceId);
+            }
         }
     }
 

@@ -185,6 +185,110 @@ public actor SidekickBridgeClient {
         )
     }
 
+    public struct RealtimeSessionGrant: Codable, Equatable, Sendable {
+        public let clientSecret: String
+        public let expiresAt: TimeInterval
+        public let model: String
+        public let voice: String
+        public let wsUrl: String
+
+        public init(clientSecret: String, expiresAt: TimeInterval, model: String, voice: String, wsUrl: String) {
+            self.clientSecret = clientSecret
+            self.expiresAt = expiresAt
+            self.model = model
+            self.voice = voice
+            self.wsUrl = wsUrl
+        }
+    }
+
+    /// Requests a short-lived (60 s) OpenAI Realtime ephemeral client secret from the paired
+    /// Windows Sidekick Bridge (`POST /realtime/session` over leaf-DER pinned TLS).
+    public static func mintRealtimeSession(config: PairedBridgeConfig) async throws -> RealtimeSessionGrant {
+        guard let nwPort = NWEndpoint.Port(rawValue: config.port) else {
+            throw SidekickBridgeError.invalidEndpoint
+        }
+        let params = SidekickCertificatePinning.makePinnedTLSParameters(
+            expectedLeafDerSha256Hex: config.certLeafDerSha256Hex
+        )
+        let conn = NWConnection(host: NWEndpoint.Host(config.host), port: nwPort, using: params)
+        let q = DispatchQueue(label: "sidekick.bridge.mint")
+
+        let requestHead =
+            "POST /realtime/session HTTP/1.1\r\n" +
+            "Host: \(config.host):\(config.port)\r\n" +
+            "Authorization: Bearer \(config.token)\r\n" +
+            "Content-Length: 0\r\n" +
+            "Connection: close\r\n\r\n"
+        let rawReq = Data(requestHead.utf8)
+
+        let rawResponse: Data = try await withCheckedThrowingContinuation { cont in
+            let once = OnceContinuation(cont, onFinish: { conn.cancel() })
+            let acc = MutableDataBox()
+
+            @Sendable func readMore() {
+                conn.receive(minimumIncompleteLength: 1, maximumLength: 8192) { data, _, isComplete, recvErr in
+                    if let data { acc.append(data) }
+                    if let recvErr {
+                        once.finish(.failure(recvErr))
+                    } else if isComplete {
+                        once.finish(.success(acc.snapshot()))
+                    } else {
+                        readMore()
+                    }
+                }
+            }
+
+            conn.stateUpdateHandler = { state in
+                switch state {
+                case .ready:
+                    conn.send(content: rawReq, completion: .contentProcessed { sendErr in
+                        if let sendErr {
+                            once.finish(.failure(sendErr))
+                            return
+                        }
+                        readMore()
+                    })
+                case .failed(let err):
+                    once.finish(.failure(err))
+                case .waiting(let err):
+                    once.finish(.failure(err))
+                default:
+                    break
+                }
+            }
+            conn.start(queue: q)
+        }
+
+        guard let splitRange = rawResponse.range(of: Data("\r\n\r\n".utf8)) else {
+            throw SidekickBridgeError.rpcFailed("Malformed response from Bridge /realtime/session.")
+        }
+        let jsonBody = rawResponse[splitRange.upperBound...]
+        struct MintReply: Decodable {
+            let ok: Bool
+            let clientSecret: String?
+            let expiresAt: TimeInterval?
+            let model: String?
+            let voice: String?
+            let wsUrl: String?
+            let error: String?
+        }
+        let reply = try JSONDecoder().decode(MintReply.self, from: jsonBody)
+        guard reply.ok,
+              let secret = reply.clientSecret,
+              let model = reply.model,
+              let wsUrl = reply.wsUrl
+        else {
+            throw SidekickBridgeError.rpcFailed(reply.error ?? "mint_failed")
+        }
+        return RealtimeSessionGrant(
+            clientSecret: secret,
+            expiresAt: reply.expiresAt ?? (Date().timeIntervalSince1970 + 60),
+            model: model,
+            voice: reply.voice ?? "alloy",
+            wsUrl: wsUrl
+        )
+    }
+
     /// Connects a persistent leaf-DER pinned WebSocket authenticated via `Authorization: Bearer`.
     public func connect(config: PairedBridgeConfig) async throws {
         disconnect()

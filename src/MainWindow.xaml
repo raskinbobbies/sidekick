@@ -121,7 +121,7 @@
    <ScrollViewer Grid.Row="1" VerticalScrollBarVisibility="Auto"><StackPanel Name="Notices"/></ScrollViewer>
   </Grid>
   <Grid Name="PhonePanel" Grid.Row="3" Visibility="Collapsed">
-   <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/><RowDefinition Height="*"/></Grid.RowDefinitions>
+   <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/><RowDefinition Height="*"/></Grid.RowDefinitions>
    <DockPanel Margin="0,0,0,8">
     <StackPanel DockPanel.Dock="Right" Orientation="Horizontal">
      <Button Name="FirewallSetupButton" Content="Setup firewall" FontSize="12" Padding="11,6" Margin="0,0,8,0" Click="FirewallSetupClick"/>
@@ -132,23 +132,42 @@
      <TextBlock Name="BridgeStatusText" Text="Stopped. Runs without administrator privileges." Style="{StaticResource Small}" TextWrapping="Wrap"/>
     </StackPanel>
    </DockPanel>
-   <Border Grid.Row="1" Background="#1A1E26" CornerRadius="10" Padding="12" Margin="0,0,0,8">
+   <Border Grid.Row="1" Background="#1A1E26" CornerRadius="10" Padding="10" Margin="0,0,0,8">
     <Grid>
      <Grid.ColumnDefinitions><ColumnDefinition Width="Auto"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
-     <Border Background="White" CornerRadius="6" Padding="6" Width="126" Height="126" Margin="0,0,14,0">
+     <Border Background="White" CornerRadius="6" Padding="5" Width="104" Height="104" Margin="0,0,12,0">
       <Image Name="PairingQrImage" Stretch="Uniform"/>
      </Border>
      <StackPanel Grid.Column="1" VerticalAlignment="Center">
       <TextBlock Name="PairingTitle" Text="Pair your iPhone over home Wi-Fi" FontWeight="SemiBold"/>
-      <TextBlock Name="PairingHint" Text="Start the phone bridge, then click Pair iPhone to generate a 90-second QR code." Style="{StaticResource Small}" TextWrapping="Wrap" Margin="0,4,0,10"/>
+      <TextBlock Name="PairingHint" Text="Start the phone bridge, then click Pair iPhone to generate a 90-second QR code." Style="{StaticResource Small}" TextWrapping="Wrap" Margin="0,3,0,8"/>
       <StackPanel Orientation="Horizontal">
-       <Button Name="PairButton" Content="Pair iPhone" FontSize="12" Padding="12,6" Click="PairClick" IsEnabled="False"/>
-       <Button Name="CopyPairUriButton" Content="Copy link" FontSize="12" Padding="10,6" Margin="8,0,0,0" Click="CopyPairUriClick" Visibility="Collapsed"/>
+       <Button Name="PairButton" Content="Pair iPhone" FontSize="12" Padding="11,5" Click="PairClick" IsEnabled="False"/>
+       <Button Name="CopyPairUriButton" Content="Copy link" FontSize="12" Padding="10,5" Margin="8,0,0,0" Click="CopyPairUriClick" Visibility="Collapsed"/>
       </StackPanel>
      </StackPanel>
     </Grid>
    </Border>
-   <ScrollViewer Grid.Row="2" VerticalScrollBarVisibility="Auto">
+   <Border Grid.Row="2" Background="#1A1E26" CornerRadius="10" Padding="10" Margin="0,0,0,8">
+    <StackPanel>
+     <DockPanel Margin="0,0,0,6">
+      <CheckBox Name="CloudRealtimeEnabled" DockPanel.Dock="Right" Click="CloudSettingsChanged" AutomationProperties.Name="Enable Cloud Realtime"/>
+      <TextBlock Text="Cloud Voice (OpenAI Realtime · 0% GPU)" FontWeight="SemiBold" VerticalAlignment="Center"/>
+     </DockPanel>
+     <DockPanel Margin="0,0,0,6">
+      <CheckBox Name="CloudEgressConsent" DockPanel.Dock="Right" Click="CloudSettingsChanged" AutomationProperties.Name="Allow sending thread contents to OpenAI"/>
+      <TextBlock Text="Allow sending thread contents to OpenAI (off = titles/status only)" Style="{StaticResource Small}" VerticalAlignment="Center"/>
+     </DockPanel>
+     <DockPanel Margin="0,0,0,4">
+      <Button Name="ClearApiKeyButton" DockPanel.Dock="Right" Content="Clear" FontSize="11" Padding="9,4" Margin="6,0,0,0" Click="ClearApiKeyClick"/>
+      <Button Name="SaveApiKeyButton" DockPanel.Dock="Right" Content="Save key" FontSize="11" Padding="10,4" Margin="6,0,0,0" Click="SaveApiKeyClick"/>
+      <TextBox Name="CloudModelBox" DockPanel.Dock="Right" Width="128" Margin="6,0,0,0" Background="#232933" BorderBrush="#414652" Foreground="White" Padding="6,2" FontSize="12" VerticalContentAlignment="Center" LostFocus="CloudModelLostFocus" ToolTip="OpenAI Realtime model ID (default gpt-realtime-mini)"/>
+      <PasswordBox Name="OpenAiKeyBox" Background="#232933" BorderBrush="#414652" Foreground="White" Padding="6,2" FontSize="12" VerticalContentAlignment="Center" ToolTip="Spend-capped OpenAI project API key (encrypted with Windows DPAPI CurrentUser)"/>
+     </DockPanel>
+     <TextBlock Name="CloudStatusText" Text="No API key saved. Use a spend-capped project key (DPAPI CurrentUser)." Style="{StaticResource Small}" TextTrimming="CharacterEllipsis"/>
+    </StackPanel>
+   </Border>
+   <ScrollViewer Grid.Row="3" VerticalScrollBarVisibility="Auto">
     <StackPanel Name="PairedDevicesPanel"/>
    </ScrollViewer>
   </Grid>

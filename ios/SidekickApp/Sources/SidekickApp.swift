@@ -40,12 +40,12 @@ final class SidekickAppModel: ObservableObject {
     @Published var keepScreenAwake = true
     @Published var lastActionBanner: String?
 
-    // Local M5 Voice Engine state
+    // Voice Engine state (Local M5 Mac or Cloud OpenAI Realtime via Windows Bridge)
     @Published var pairedVoiceConfig: PairedBridgeConfig?
-    @Published var selectedEngineKind: VoiceEngineKind = .localM5
+    @Published var selectedEngineKind: VoiceEngineKind = .cloudRealtime
     @Published var listeningMode: VoiceListeningMode = .tapToTalk
     @Published var voiceState: VoiceEngineState = .disconnected
-    @Published var voiceStatusText = "Voice server not paired."
+    @Published var voiceStatusText = "Ready when paired."
     @Published var isTalkingHold = false
     @Published var voiceTranscript: [VoiceTranscriptEntry] = []
 
@@ -58,7 +58,10 @@ final class SidekickAppModel: ObservableObject {
     private let bridge = SidekickBridgeClient()
     private let toolBroker: VoiceToolBroker
     private let localVoiceEngine = LocalM5VoiceEngine()
-    private var activeVoiceEngine: any SidekickVoiceEngine { localVoiceEngine }
+    private let cloudVoiceEngine = CloudRealtimeVoiceEngine()
+    private var activeVoiceEngine: any SidekickVoiceEngine {
+        selectedEngineKind == .cloudRealtime ? cloudVoiceEngine : localVoiceEngine
+    }
     private var voiceEventTask: Task<Void, Never>?
 
     private let audio = SidekickAudioPipeline()
@@ -90,9 +93,17 @@ final class SidekickAppModel: ObservableObject {
         audio.onCapturePCM16k = { [weak self] pcm16 in
             Task { @MainActor [weak self] in
                 guard let self else { return }
-                guard self.isVoiceSessionActive else { return }
+                guard self.isVoiceSessionActive, self.selectedEngineKind == .localM5 else { return }
                 if self.listeningMode == .tapToTalk && !self.isTalkingHold { return }
-                await self.activeVoiceEngine.sendAudioPCM16(pcm16)
+                await self.localVoiceEngine.sendAudioPCM16(pcm16)
+            }
+        }
+        audio.onCapturePCM24k = { [weak self] pcm24 in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                guard self.isVoiceSessionActive, self.selectedEngineKind == .cloudRealtime else { return }
+                if self.listeningMode == .tapToTalk && !self.isTalkingHold { return }
+                await self.cloudVoiceEngine.sendAudioPCM16(pcm24)
             }
         }
     }
@@ -140,11 +151,15 @@ final class SidekickAppModel: ObservableObject {
         }
         await bridge.setRevokedHandler { [weak self] in
             Task { @MainActor [weak self] in
+                guard let self else { return }
+                if self.selectedEngineKind == .cloudRealtime && self.isVoiceSessionActive {
+                    await self.stopVoiceSession()
+                }
                 SidekickKeychain.delete(slot: .windowsBridge)
-                self?.pairedConfig = nil
-                self?.isConnected = false
-                self?.threads = []
-                self?.statusText = "Revoked by Windows Sidekick. Scan a new QR code to re-pair."
+                self.pairedConfig = nil
+                self.isConnected = false
+                self.threads = []
+                self.statusText = "Revoked by Windows Sidekick. Scan a new QR code to re-pair."
             }
         }
         do {
@@ -210,14 +225,21 @@ final class SidekickAppModel: ObservableObject {
     // MARK: - Voice Session (`SidekickVoiceEngine` + `VoiceToolBroker`)
 
     func startVoiceSession() async {
-        guard selectedEngineKind == .localM5 else {
-            voiceStatusText = "Cloud OpenAI Realtime engine lands in M1c."
-            return
+        let cfg: PairedBridgeConfig
+        if selectedEngineKind == .cloudRealtime {
+            guard let winCfg = pairedConfig else {
+                voiceStatusText = "Pair your Windows PC Bridge in Connect first."
+                return
+            }
+            cfg = winCfg
+        } else {
+            guard let macCfg = pairedVoiceConfig else {
+                voiceStatusText = "Pair your JK M5 local voice server in Connect first."
+                return
+            }
+            cfg = macCfg
         }
-        guard let cfg = pairedVoiceConfig else {
-            voiceStatusText = "Pair your JK M5 local voice server in Connect first."
-            return
-        }
+
         do {
             if !audioRunning {
                 try audio.configureAndStart(enableVoiceProcessing: true)
@@ -226,9 +248,11 @@ final class SidekickAppModel: ObservableObject {
             }
             await toolBroker.resetTurnGuards()
             startVoiceEventListener()
-            voiceStatusText = "Connecting to JK M5 voice server…"
+            voiceStatusText = selectedEngineKind == .cloudRealtime
+                ? "Minting 60s OpenAI Realtime token via Windows…"
+                : "Connecting to JK M5 voice server…"
             try await activeVoiceEngine.connect(config: cfg, listeningMode: listeningMode)
-            voiceStatusText = "Live on JK M5 (\(listeningMode.displayName))"
+            voiceStatusText = "Live (\(selectedEngineKind.displayName) · \(listeningMode.displayName))"
         } catch {
             voiceState = .failed(error.localizedDescription)
             voiceStatusText = "Voice connect failed: \(error.localizedDescription)"
@@ -239,15 +263,14 @@ final class SidekickAppModel: ObservableObject {
         isTalkingHold = false
         voiceEventTask?.cancel()
         voiceEventTask = nil
-        await activeVoiceEngine.disconnect()
+        await localVoiceEngine.disconnect()
+        await cloudVoiceEngine.disconnect()
         if audioRunning {
             audio.stop()
             audioRunning = false
         }
         voiceState = .disconnected
-        if let cfg = pairedVoiceConfig {
-            voiceStatusText = "Disconnected (\(cfg.host):\(cfg.port))"
-        }
+        voiceStatusText = "Voice session ended."
     }
 
     func updateListeningMode(_ mode: VoiceListeningMode) async {
@@ -255,7 +278,7 @@ final class SidekickAppModel: ObservableObject {
         isTalkingHold = false
         guard isVoiceSessionActive else { return }
         try? await activeVoiceEngine.setListeningMode(mode)
-        voiceStatusText = "Live on JK M5 (\(mode.displayName))"
+        voiceStatusText = "Live (\(selectedEngineKind.displayName) · \(mode.displayName))"
     }
 
     func toggleTapToTalk() async {

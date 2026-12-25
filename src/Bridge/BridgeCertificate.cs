@@ -128,7 +128,7 @@ internal static class BridgeCertificate
     [DllImport("kernel32.dll")]
     private static extern nint LocalFree(nint hMem);
 
-    private static byte[] ProtectPassword(string password)
+    internal static byte[] ProtectPassword(string password)
     {
         var input = Encoding.UTF8.GetBytes(password);
         var inHandle = GCHandle.Alloc(input, GCHandleType.Pinned);
@@ -148,7 +148,7 @@ internal static class BridgeCertificate
         finally { inHandle.Free(); }
     }
 
-    private static string UnprotectPassword(byte[] encrypted)
+    internal static string UnprotectPassword(byte[] encrypted)
     {
         var inHandle = GCHandle.Alloc(encrypted, GCHandleType.Pinned);
         try
@@ -167,7 +167,7 @@ internal static class BridgeCertificate
         finally { inHandle.Free(); }
     }
 
-    private static void WriteAtomic(string path, byte[] data)
+    internal static void WriteAtomic(string path, byte[] data)
     {
         var tmp = path + ".tmp";
         using (var fs = new FileStream(tmp, FileMode.Create, FileAccess.Write, FileShare.None))

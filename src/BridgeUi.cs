@@ -18,6 +18,7 @@ public partial class MainWindow : IBridgeHost
     private readonly BridgeHandles bridgeHandles = new();
     private readonly DispatcherTimer pairingTimer = new() { Interval = TimeSpan.FromSeconds(1) };
     private BridgeAuth? bridgeAuth;
+    private CloudRealtimeService? cloudRealtime;
     private BridgeServer? bridgeServer;
     private BridgeMdns? bridgeMdns;
     private X509Certificate2? bridgeCert;
@@ -27,6 +28,7 @@ public partial class MainWindow : IBridgeHost
     {
         if (check) return;
         bridgeAuth = new BridgeAuth();
+        cloudRealtime = new CloudRealtimeService();
         pairingTimer.Tick += (_, _) => UpdatePairingCountdown();
         RefreshBridgeUi();
     }
@@ -43,6 +45,75 @@ public partial class MainWindow : IBridgeHost
         }
         bridgeCert?.Dispose();
         bridgeCert = null;
+        cloudRealtime?.Dispose();
+        cloudRealtime = null;
+    }
+
+    private void CloudSettingsChanged(object sender, RoutedEventArgs e)
+    {
+        if (cloudRealtime == null || updating) return;
+        cloudRealtime.UpdateSettings(cloudRealtime.Settings with
+        {
+            Enabled = CloudRealtimeEnabled.IsChecked == true,
+            AllowThreadContentEgress = CloudEgressConsent.IsChecked == true,
+            Model = CloudModelBox.Text
+        });
+        RefreshCloudUi();
+    }
+
+    private void CloudModelLostFocus(object sender, RoutedEventArgs e)
+    {
+        if (cloudRealtime == null || updating) return;
+        cloudRealtime.UpdateSettings(cloudRealtime.Settings with { Model = CloudModelBox.Text });
+        RefreshCloudUi();
+    }
+
+    private void SaveApiKeyClick(object sender, RoutedEventArgs e)
+    {
+        if (cloudRealtime == null) return;
+        var key = OpenAiKeyBox.Password.Trim();
+        if (string.IsNullOrEmpty(key))
+        {
+            CloudStatusText.Text = "Paste your OpenAI API key first.";
+            return;
+        }
+        try
+        {
+            cloudRealtime.SaveApiKey(key);
+            OpenAiKeyBox.Clear();
+            cloudRealtime.UpdateSettings(cloudRealtime.Settings with { Enabled = true, Model = CloudModelBox.Text });
+            RefreshCloudUi();
+        }
+        catch (Exception ex)
+        {
+            CloudStatusText.Text = $"Could not save key: {ex.Message}";
+        }
+    }
+
+    private void ClearApiKeyClick(object sender, RoutedEventArgs e)
+    {
+        if (cloudRealtime == null) return;
+        cloudRealtime.ClearApiKey();
+        OpenAiKeyBox.Clear();
+        cloudRealtime.UpdateSettings(cloudRealtime.Settings with { Enabled = false });
+        RefreshCloudUi();
+    }
+
+    private void RefreshCloudUi()
+    {
+        if (closed || designer || cloudRealtime == null) return;
+        var s = cloudRealtime.Settings;
+        updating = true;
+        CloudRealtimeEnabled.IsChecked = s.Enabled;
+        CloudEgressConsent.IsChecked = s.AllowThreadContentEgress;
+        if (!CloudModelBox.IsKeyboardFocused) CloudModelBox.Text = s.Model;
+        updating = false;
+        ClearApiKeyButton.IsEnabled = cloudRealtime.HasApiKey;
+        CloudStatusText.Text = !cloudRealtime.HasApiKey
+            ? "No API key saved. Use a spend-capped project key (encrypted with DPAPI CurrentUser)."
+            : s.Enabled
+                ? $"Ready ({s.Model}) · Thread contents {(s.AllowThreadContentEgress ? "allowed" : "blocked")} · DPAPI protected"
+                : "API key saved (disabled). Toggle Cloud Voice on to mint 60s iPhone tokens.";
     }
 
     private void FirewallSetupClick(object sender, RoutedEventArgs e)
@@ -149,6 +220,7 @@ public partial class MainWindow : IBridgeHost
         bool running = bridgeServer?.IsRunning == true;
         BridgeToggleButton.Content = running ? "Stop phone bridge" : "Start phone bridge";
         PairButton.IsEnabled = running;
+        RefreshCloudUi();
 
         if (running)
         {
@@ -266,8 +338,9 @@ public partial class MainWindow : IBridgeHost
         int maxChars,
         CancellationToken ct)
     {
-        // Cloud egress consent gate is off by default (M1c adds opt-in toggle).
-        if (string.Equals(consumerMode, "cloud_voice", StringComparison.OrdinalIgnoreCase))
+        // Explicit Cloud data-egress consent gate (off by default).
+        if (string.Equals(consumerMode, "cloud_voice", StringComparison.OrdinalIgnoreCase) &&
+            cloudRealtime?.Settings.AllowThreadContentEgress != true)
             return new(false, "cloud_egress_disabled");
 
         var remote = server;
@@ -341,4 +414,13 @@ public partial class MainWindow : IBridgeHost
             PaintCaption();
         });
     }
+
+    Task<RealtimeSessionMintResult> IBridgeHost.MintCloudRealtimeSessionAsync(string deviceId, CancellationToken ct)
+    {
+        if (cloudRealtime == null)
+            return Task.FromResult(new RealtimeSessionMintResult(false, 403, Error: "cloud_disabled"));
+        return cloudRealtime.MintSessionAsync(deviceId, ct: ct);
+    }
+
+    void IBridgeHost.OnDeviceDisconnected(string deviceId) => cloudRealtime?.ReleaseLease(deviceId);
 }

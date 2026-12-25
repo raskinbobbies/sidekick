@@ -28,8 +28,11 @@ public sealed class BridgeTests
             new("Storage backend", "BrainDump", "Needs input", false, "id-2", "run-2", "env-1")
         ];
         public bool ReadConnected { get; set; } = true;
+        public bool AllowCloudEgress { get; set; } = false;
         public int LastQuietMinutes { get; private set; } = -1;
         public SwitchOutcome NextSwitchOutcome { get; set; } = SwitchOutcome.Switched;
+        public CloudRealtimeService? CloudService { get; set; }
+        public string? LastDisconnectedDeviceId { get; private set; }
 
         public HandleTarget[] ListThreads(string? filter, bool attentionOnly)
         {
@@ -45,7 +48,7 @@ public sealed class BridgeTests
 
         public Task<BridgeReadThreadResult> ReadThreadAsync(HandleTarget target, string consumerMode, int maxMessages, int maxChars, CancellationToken ct)
         {
-            if (consumerMode == "cloud_voice")
+            if (consumerMode == "cloud_voice" && !AllowCloudEgress)
                 return Task.FromResult(new BridgeReadThreadResult(false, "cloud_egress_disabled"));
             if (!ReadConnected)
                 return Task.FromResult(new BridgeReadThreadResult(false, "t3_read_disconnected"));
@@ -65,6 +68,19 @@ public sealed class BridgeTests
             => Task.FromResult(new SwitchResult(NextSwitchOutcome, Error: NextSwitchOutcome == SwitchOutcome.Switched ? null : "blocked"));
 
         public void SetQuietMode(int minutes) => LastQuietMinutes = minutes;
+
+        public Task<RealtimeSessionMintResult> MintCloudRealtimeSessionAsync(string deviceId, CancellationToken ct)
+        {
+            if (CloudService == null)
+                return Task.FromResult(new RealtimeSessionMintResult(false, 403, Error: "cloud_disabled"));
+            return CloudService.MintSessionAsync(deviceId, ct: ct);
+        }
+
+        public void OnDeviceDisconnected(string deviceId)
+        {
+            LastDisconnectedDeviceId = deviceId;
+            CloudService?.ReleaseLease(deviceId);
+        }
     }
 
     [Fact]
@@ -212,6 +228,77 @@ public sealed class BridgeTests
             var recv = await ws.ReceiveAsync(buf, new CancellationTokenSource(3000).Token);
             var revokedMsg = Encoding.UTF8.GetString(buf, 0, recv.Count);
             Assert.Contains("bridge.revoked", revokedMsg);
+            Assert.Equal(deviceId, host.LastDisconnectedDeviceId);
+        }
+        finally
+        {
+            try { if (Directory.Exists(tmp)) Directory.Delete(tmp, true); } catch { }
+        }
+    }
+
+    private sealed class StubOpenAiHandler(Func<HttpRequestMessage, Task<HttpResponseMessage>> responder) : HttpMessageHandler
+    {
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+            => responder(request);
+    }
+
+    [Fact]
+    public async Task CloudRealtimeServiceEnforcesTtlRateLimitDpapiAndLeaseRelease()
+    {
+        var tmp = Path.Combine(Path.GetTempPath(), "sidekick-cloud-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(tmp);
+        string? seenBody = null;
+        string? seenAuth = null;
+        using var http = new HttpClient(new StubOpenAiHandler(async req =>
+        {
+            seenAuth = req.Headers.Authorization?.ToString();
+            seenBody = await req.Content!.ReadAsStringAsync();
+            return new HttpResponseMessage(HttpStatusCode.OK)
+            {
+                Content = new StringContent("{\"value\":\"ek_test_secret_123\",\"expires_at\":1800000060}", Encoding.UTF8, "application/json")
+            };
+        }));
+
+        try
+        {
+            using var svc = new CloudRealtimeService(tmp, http);
+            var now = DateTimeOffset.UtcNow;
+
+            // Disabled by default
+            var disabled = await svc.MintSessionAsync("dev-1", now);
+            Assert.False(disabled.Ok);
+            Assert.Equal("cloud_disabled", disabled.Error);
+
+            // Save DPAPI key & enable
+            svc.SaveApiKey("sk-test-project-key");
+            svc.UpdateSettings(new CloudRealtimeSettings(Enabled: true, AllowThreadContentEgress: false, Model: "gpt-realtime-mini", Voice: "alloy"));
+            Assert.DoesNotContain("sk-test-project-key", File.ReadAllText(Path.Combine(tmp, "cloud.json")));
+
+            // First 5 mints succeed with explicit expires_after.seconds = 60
+            for (int i = 0; i < 5; i++)
+            {
+                var ok = await svc.MintSessionAsync("dev-1", now.AddSeconds(i));
+                Assert.True(ok.Ok);
+                Assert.Equal("ek_test_secret_123", ok.ClientSecret);
+                Assert.Equal("wss://api.openai.com/v1/realtime?model=gpt-realtime-mini", ok.WsUrl);
+            }
+            Assert.Equal("Bearer sk-test-project-key", seenAuth);
+            Assert.Contains("\"seconds\":60", seenBody);
+            Assert.True(svc.HasActiveLease("dev-1", now.AddSeconds(10)));
+
+            // 6th mint within 10 minutes is rate-limited
+            var limited = await svc.MintSessionAsync("dev-1", now.AddSeconds(20));
+            Assert.False(limited.Ok);
+            Assert.Equal(429, limited.StatusCode);
+            Assert.Equal("rate_limited", limited.Error);
+
+            // After 10-minute window, minting succeeds again
+            var later = await svc.MintSessionAsync("dev-1", now.AddMinutes(11));
+            Assert.True(later.Ok);
+
+            // Disconnecting releases active lease
+            svc.ReleaseLease("dev-1");
+            Assert.False(svc.HasActiveLease("dev-1", now.AddMinutes(11)));
         }
         finally
         {

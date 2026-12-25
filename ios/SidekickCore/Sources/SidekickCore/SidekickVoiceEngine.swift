@@ -19,7 +19,7 @@ public enum VoiceEngineKind: String, Codable, CaseIterable, Sendable {
     public var displayName: String {
         switch self {
         case .localM5: return "Local M5 Mac"
-        case .cloudRealtime: return "Cloud Realtime (M1c)"
+        case .cloudRealtime: return "Cloud Realtime"
         }
     }
 }

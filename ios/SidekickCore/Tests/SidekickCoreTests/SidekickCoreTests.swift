@@ -448,5 +448,143 @@ final class SidekickCoreTests: XCTestCase {
         await engine.disconnect()
         XCTAssertTrue(sawTranscript && sawToolCall && sawAudioChunk && sawAudioEnd)
     }
+
+    func testCloudRealtimeVoiceEngineSessionUpdateToolCallAndAudioDelta() async throws {
+        // Local loopback mock OpenAI Realtime WS server verifying GA session.update,
+        // response.function_call_arguments.done -> tool output -> response.output_audio.delta.
+        let thisFile = URL(fileURLWithPath: #filePath)
+        let repoRoot = thisFile
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+        let localVoiceDir = repoRoot.appendingPathComponent("local-voice").path
+        let venvPython = repoRoot.appendingPathComponent("local-voice/.venv/bin/python").path
+        let pythonBin = FileManager.default.isExecutableFile(atPath: venvPython)
+            ? venvPython
+            : (FileManager.default.isExecutableFile(atPath: "/opt/homebrew/bin/python3") ? "/opt/homebrew/bin/python3" : "/usr/bin/python3")
+
+        let mockScript = """
+        import asyncio, base64, json, struct, sys
+        sys.path.insert(0, sys.argv[1])
+        from sidekick_voice.server import compute_ws_accept_key, encode_ws_frame, read_ws_frame
+
+        async def handle(reader, writer):
+            head = (await reader.readuntil(b'\\r\\n\\r\\n')).decode('ascii')
+            headers = {}
+            for line in head.split('\\r\\n')[1:]:
+                if ':' in line:
+                    k, v = line.split(':', 1)
+                    headers[k.strip().lower()] = v.strip()
+            assert headers.get('authorization') == 'Bearer ek_mock_secret'
+            accept = compute_ws_accept_key(headers['sec-websocket-key'])
+            writer.write(
+                f'HTTP/1.1 101 Switching Protocols\\r\\nUpgrade: websocket\\r\\nConnection: Upgrade\\r\\nSec-WebSocket-Accept: {accept}\\r\\n\\r\\n'.encode()
+            )
+            await writer.drain()
+
+            async def send(obj):
+                writer.write(encode_ws_frame(0x1, json.dumps(obj).encode()))
+                await writer.drain()
+
+            await send({'type': 'session.created'})
+            # Expect session.update with far_field noise reduction & 24kHz audio/pcm
+            op, data = await read_ws_frame(reader)
+            upd = json.loads(data.decode())
+            assert upd['type'] == 'session.update'
+            assert upd['session']['audio']['input']['noise_reduction']['type'] == 'far_field'
+            assert upd['session']['audio']['input']['format']['rate'] == 24000
+            await send({'type': 'session.updated'})
+
+            # Emit a function call, expect function_call_output + response.create, then stream PCM audio
+            await send({
+                'type': 'response.function_call_arguments.done',
+                'call_id': 'fc_1',
+                'name': 'switch_desktop_thread',
+                'arguments': '{"handle":"e1-h2"}'
+            })
+            saw_output = False
+            for _ in range(4):
+                op, data = await read_ws_frame(reader)
+                if op == 0x1:
+                    ev = json.loads(data.decode())
+                    if ev.get('type') == 'conversation.item.create' and ev['item'].get('type') == 'function_call_output':
+                        saw_output = True
+                    if ev.get('type') == 'response.create' and saw_output:
+                        break
+            assert saw_output
+            pcm = struct.pack('<' + 'h' * 120, *([900] * 120))
+            await send({'type': 'response.created'})
+            await send({'type': 'response.output_audio.delta', 'delta': base64.b64encode(pcm).decode()})
+            await send({'type': 'response.output_audio_transcript.done', 'transcript': 'Switched to BrainDump.'})
+            await send({'type': 'response.output_audio.done'})
+            await asyncio.sleep(0.5)
+            writer.close()
+
+        async def main():
+            srv = await asyncio.start_server(handle, '127.0.0.1', 0)
+            port = srv.sockets[0].getsockname()[1]
+            print(port, flush=True)
+            async with srv:
+                await asyncio.sleep(6)
+
+        asyncio.run(main())
+        """
+
+        let proc = Process()
+        proc.executableURL = URL(fileURLWithPath: pythonBin)
+        proc.arguments = ["-c", mockScript, localVoiceDir]
+        let outPipe = Pipe()
+        proc.standardOutput = outPipe
+        proc.standardError = Pipe()
+        try proc.run()
+        defer { if proc.isRunning { proc.terminate() } }
+
+        var portData = Data()
+        while let ch = try outPipe.fileHandleForReading.read(upToCount: 1), !ch.isEmpty {
+            if ch[0] == 0x0A { break }
+            portData.append(ch)
+        }
+        let port = try XCTUnwrap(UInt16(String(decoding: portData, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)))
+
+        let grant = SidekickBridgeClient.RealtimeSessionGrant(
+            clientSecret: "ek_mock_secret",
+            expiresAt: Date().timeIntervalSince1970 + 60,
+            model: "gpt-realtime-mini",
+            voice: "alloy",
+            wsUrl: "ws://127.0.0.1:\(port)/v1/realtime?model=gpt-realtime-mini"
+        )
+        let engine = CloudRealtimeVoiceEngine()
+        try await engine.connect(grant: grant, listeningMode: .adaptiveVad)
+
+        var sawTool = false
+        var sawAudio = false
+        var sawText = false
+        var sawEnd = false
+
+        for await event in engine.events {
+            switch event {
+            case .toolCallRequested(let call):
+                XCTAssertEqual(call.name, "switch_desktop_thread")
+                sawTool = true
+                try await engine.submitToolResult(callId: call.callId, jsonPayload: "{\"ok\":true,\"outcome\":\"switched\"}")
+            case .assistantAudioChunk(_, let pcm, let sr):
+                XCTAssertEqual(sr, 24000)
+                XCTAssertEqual(pcm.count, 240)
+                sawAudio = true
+            case .assistantText(_, let text):
+                XCTAssertEqual(text, "Switched to BrainDump.")
+                sawText = true
+            case .assistantAudioEnd:
+                sawEnd = true
+            default:
+                break
+            }
+            if sawTool && sawAudio && sawText && sawEnd { break }
+        }
+        await engine.disconnect()
+        XCTAssertTrue(sawTool && sawAudio && sawText && sawEnd)
+    }
     #endif
 }
