@@ -60,6 +60,87 @@ final class SidekickCoreTests: XCTestCase {
         XCTAssertThrowsError(try SidekickPairingPayload.parse(urlString: expired, now: now)) { err in
             XCTAssertEqual(err as? SidekickPairingPayload.ParseError, .expired)
         }
+
+        // Voice server role=voice parses cleanly (while omitted role defaults to .bridge)
+        XCTAssertEqual(parsed.role, .bridge)
+        let voiceUri = "sidekick://pair?v=1&role=voice&id=mac-1&host=192.168.1.20&port=43848&cert=\(validPin)&code=vsecret&exp=\(Int(future.timeIntervalSince1970))"
+        let parsedVoice = try SidekickPairingPayload.parse(urlString: voiceUri, now: now)
+        XCTAssertEqual(parsedVoice.role, .voice)
+        XCTAssertEqual(parsedVoice.port, 43848)
+    }
+
+    func testVoiceToolBrokerEnforcesPerTurnQuietGuardAndConsumerMode() async {
+        actor FakeExecutor: SidekickBridgeToolExecutor {
+            var lastConsumerMode: String?
+            var lastQuietMinutes: Int?
+
+            func listThreads(filter: String?, attentionOnly: Bool) async throws -> [SidekickThread] {
+                [
+                    SidekickThread(
+                        handle: "e1-h2",
+                        title: "Storage backend",
+                        project: "BrainDump",
+                        status: "Needs input",
+                        active: false,
+                        pinned: true,
+                        needsAttention: true,
+                        visibleInSidebar: true
+                    )
+                ]
+            }
+
+            func readThread(handle: String, consumerMode: String, maxMessages: Int, maxChars: Int) async throws -> SidekickThreadDetail {
+                lastConsumerMode = consumerMode
+                return SidekickThreadDetail(
+                    handle: handle,
+                    title: "Storage backend",
+                    project: "BrainDump",
+                    status: "Needs input",
+                    waitingForInput: true,
+                    pendingRequestCount: 1,
+                    latestRunId: "run-2",
+                    messages: [SidekickThreadMessage(role: "assistant", text: "Store locally or in cloud?")]
+                )
+            }
+
+            func switchDesktopThread(handle: String) async throws -> SwitchThreadResponse {
+                SwitchThreadResponse(ok: true, outcome: "switched", title: "Storage backend", project: "BrainDump", error: nil)
+            }
+
+            func setQuietMode(minutes: Int) async throws {
+                lastQuietMinutes = minutes
+            }
+        }
+
+        let exec = FakeExecutor()
+        let broker = VoiceToolBroker(bridge: exec)
+
+        // Turn 1: read_thread tags consumerMode="local_voice" and arms per-turn quiet guard
+        let readRes = await broker.execute(
+            call: VoiceToolCall(turnId: 1, callId: "c1", name: "read_thread", arguments: ["handle": "e1-h2"], rawArgumentsJSON: "{\"handle\":\"e1-h2\"}"),
+            consumerMode: .localM5
+        )
+        XCTAssertTrue(readRes.contains("Storage backend"))
+        let mode = await exec.lastConsumerMode
+        XCTAssertEqual(mode, "local_voice")
+
+        // Same turnId=1: prompt-injected set_quiet_mode MUST be blocked
+        let blocked = await broker.execute(
+            call: VoiceToolCall(turnId: 1, callId: "c2", name: "set_quiet_mode", arguments: ["minutes": "60"], rawArgumentsJSON: "{\"minutes\":60}"),
+            consumerMode: .localM5
+        )
+        XCTAssertTrue(blocked.contains("blocked_quiet_mode_after_read_thread"))
+        let quietAfterBlock = await exec.lastQuietMinutes
+        XCTAssertNil(quietAfterBlock)
+
+        // Fresh turnId=2: user-requested set_quiet_mode succeeds and clamps 120 -> 60
+        let allowed = await broker.execute(
+            call: VoiceToolCall(turnId: 2, callId: "c3", name: "set_quiet_mode", arguments: ["minutes": "120"], rawArgumentsJSON: "{\"minutes\":120}"),
+            consumerMode: .localM5
+        )
+        XCTAssertTrue(allowed.contains("\"minutes\":60"))
+        let quietAfterAllow = await exec.lastQuietMinutes
+        XCTAssertEqual(quietAfterAllow, 60)
     }
 
     func testZeroBufferWatchdogDetectsSilentStallAndRecovers() {
@@ -214,6 +295,158 @@ final class SidekickCoreTests: XCTestCase {
         badConn.start(queue: queue)
         wait(for: [badExp], timeout: 5.0)
         badConn.cancel()
+    }
+
+    func testSwiftLocalM5VoiceEngineEndToEndAgainstPythonLocalVoiceServer() async throws {
+        // Cross-language M1b integration test: real Swift Network.framework LocalM5VoiceEngine
+        // (leaf-DER pinned TLS + Bearer WSS + binary PCM16 + tool.call/tool.result) talking to
+        // real Python sidekick_voice.server.LocalVoiceServer with a deterministic fake backend.
+        let thisFile = URL(fileURLWithPath: #filePath)
+        let repoRoot = thisFile
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+        let localVoiceDir = repoRoot.appendingPathComponent("local-voice").path
+        let venvPython = repoRoot.appendingPathComponent("local-voice/.venv/bin/python").path
+        let pythonBin = FileManager.default.isExecutableFile(atPath: venvPython)
+            ? venvPython
+            : (FileManager.default.isExecutableFile(atPath: "/opt/homebrew/bin/python3") ? "/opt/homebrew/bin/python3" : "/usr/bin/python3")
+
+        let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("sidekick-e2e-voice-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: tmp, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmp) }
+
+        let runner = """
+        import asyncio, json, struct, sys
+        from pathlib import Path
+        sys.path.insert(0, sys.argv[1])
+        from sidekick_voice.auth import VoiceServerAuth, ensure_tls_certificate
+        from sidekick_voice.pipeline import TtsAudioChunk
+        from sidekick_voice.server import LocalVoiceServer
+
+        class FakeBackend:
+            def __init__(self):
+                self.calls = [
+                    '<tool_call>\\n{"name": "switch_desktop_thread", "arguments": {"handle": "e1-h2"}}\\n</tool_call>',
+                    'Switched to BrainDump.'
+                ]
+            def transcribe(self, pcm16, sample_rate):
+                return 'Switch desktop to BrainDump.'
+            def generate_text(self, messages, cancel_event):
+                return self.calls.pop(0) if self.calls else 'Done.'
+            def synthesize_sentences(self, text, cancel_event):
+                pcm = struct.pack('<' + 'h' * 160, *([1200] * 160))
+                yield TtsAudioChunk(pcm16=pcm, sample_rate=24000)
+
+        async def main():
+            tmp = Path(sys.argv[2])
+            cert_pem, key_pem, cert_pin = ensure_tls_certificate(tmp / 'certs', lan_ip='127.0.0.1')
+            auth = VoiceServerAuth(tmp / 'devices.json')
+            srv = LocalVoiceServer(auth, FakeBackend(), cert_pem, key_pem, host='127.0.0.1', port=0)
+            port = await srv.start()
+            # Pick a valid safe port in URI only for parsing; pass actual port separately
+            pair = auth.create_pairing_session('127.0.0.1', 43848, cert_pin)
+            print(json.dumps({'port': port, 'pin': cert_pin, 'code': pair.code, 'serverId': pair.server_id}), flush=True)
+            await asyncio.sleep(10)
+            await srv.stop()
+
+        asyncio.run(main())
+        """
+
+        let proc = Process()
+        proc.executableURL = URL(fileURLWithPath: pythonBin)
+        proc.arguments = ["-c", runner, localVoiceDir, tmp.path]
+        let outPipe = Pipe()
+        proc.standardOutput = outPipe
+        proc.standardError = Pipe()
+        try proc.run()
+        defer { if proc.isRunning { proc.terminate() } }
+
+        var infoLine = Data()
+        while let ch = try outPipe.fileHandleForReading.read(upToCount: 1), !ch.isEmpty {
+            if ch[0] == 0x0A { break }
+            infoLine.append(ch)
+        }
+        struct ServerBoot: Decodable {
+            let port: UInt16
+            let pin: String
+            let code: String
+            let serverId: String
+        }
+        let boot = try JSONDecoder().decode(ServerBoot.self, from: infoLine)
+
+        // 1. Pair using Swift SidekickBridgeClient.pair over pinned TLS
+        let payload = SidekickPairingPayload(
+            version: 1,
+            role: .voice,
+            bridgeId: boot.serverId,
+            host: "127.0.0.1",
+            port: boot.port,
+            certLeafDerSha256Hex: boot.pin,
+            pairingCode: boot.code,
+            expiresAtUnix: Date().timeIntervalSince1970 + 90
+        )
+        let paired = try await SidekickBridgeClient.pair(payload: payload, deviceName: "Test iPhone")
+        XCTAssertEqual(paired.bridgeId, boot.serverId)
+
+        // 2. Connect LocalM5VoiceEngine over pinned WSS and run full tool-call + TTS turn
+        final class StubBridge: SidekickBridgeToolExecutor, @unchecked Sendable {
+            func listThreads(filter: String?, attentionOnly: Bool) async throws -> [SidekickThread] { [] }
+            func readThread(handle: String, consumerMode: String, maxMessages: Int, maxChars: Int) async throws -> SidekickThreadDetail {
+                throw SidekickBridgeError.notConnected
+            }
+            func switchDesktopThread(handle: String) async throws -> SwitchThreadResponse {
+                SwitchThreadResponse(ok: true, outcome: "switched", title: "Storage", project: "BrainDump", error: nil)
+            }
+            func setQuietMode(minutes: Int) async throws {}
+        }
+
+        let engine = LocalM5VoiceEngine()
+        let broker = VoiceToolBroker(bridge: StubBridge())
+        try await engine.connect(config: paired, listeningMode: .tapToTalk)
+
+        // Send 150 ms audio + commit
+        var pcm = Data(capacity: 4800)
+        for _ in 0..<2400 {
+            var s = Int16(4000).littleEndian
+            withUnsafeBytes(of: &s) { pcm.append(contentsOf: $0) }
+        }
+        await engine.sendAudioPCM16(pcm)
+        try await engine.commitManualTurn()
+
+        var sawTranscript = false
+        var sawToolCall = false
+        var sawAudioChunk = false
+        var sawAudioEnd = false
+
+        for await event in engine.events {
+            switch event {
+            case .userTranscript(_, let text):
+                XCTAssertEqual(text, "Switch desktop to BrainDump.")
+                sawTranscript = true
+            case .toolCallRequested(let call):
+                XCTAssertEqual(call.name, "switch_desktop_thread")
+                sawToolCall = true
+                let resultJson = await broker.execute(call: call, consumerMode: .localM5)
+                try await engine.submitToolResult(callId: call.callId, jsonPayload: resultJson)
+            case .assistantAudioChunk(_, let audioBytes, let sr):
+                XCTAssertEqual(sr, 24000)
+                XCTAssertEqual(audioBytes.count, 320)
+                sawAudioChunk = true
+            case .assistantAudioEnd:
+                sawAudioEnd = true
+            default:
+                break
+            }
+            if sawTranscript && sawToolCall && sawAudioChunk && sawAudioEnd {
+                break
+            }
+        }
+
+        await engine.disconnect()
+        XCTAssertTrue(sawTranscript && sawToolCall && sawAudioChunk && sawAudioEnd)
     }
     #endif
 }

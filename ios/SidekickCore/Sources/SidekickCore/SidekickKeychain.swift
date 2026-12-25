@@ -1,20 +1,24 @@
 import Foundation
 import Security
 
-/// Stores paired bridge credentials in iOS/macOS Keychain with
-/// `kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly`.
+/// Stores paired Windows Bridge and Local M5 Voice Server credentials in iOS/macOS Keychain
+/// with `kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly`.
 public enum SidekickKeychain {
-    private static let service = "com.sidekick.bridge.credentials"
-    private static let account = "windows-bridge-v1"
+    public enum Slot: String, Sendable {
+        case windowsBridge = "windows-bridge-v1"
+        case localVoiceServer = "local-voice-v1"
+    }
 
-    public static func save(_ config: PairedBridgeConfig) throws {
+    private static let service = "com.sidekick.bridge.credentials"
+
+    public static func save(_ config: PairedBridgeConfig, slot: Slot = .windowsBridge) throws {
         let data = try JSONEncoder().encode(config)
-        delete()
+        delete(slot: slot)
 
         let query: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: service,
-            kSecAttrAccount as String: account,
+            kSecAttrAccount as String: slot.rawValue,
             kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly,
             kSecValueData as String: data,
         ]
@@ -24,11 +28,11 @@ public enum SidekickKeychain {
         }
     }
 
-    public static func load() -> PairedBridgeConfig? {
+    public static func load(slot: Slot = .windowsBridge) -> PairedBridgeConfig? {
         let query: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: service,
-            kSecAttrAccount as String: account,
+            kSecAttrAccount as String: slot.rawValue,
             kSecReturnData as String: true,
             kSecMatchLimit as String: kSecMatchLimitOne,
         ]
@@ -38,11 +42,11 @@ public enum SidekickKeychain {
         return try? JSONDecoder().decode(PairedBridgeConfig.self, from: data)
     }
 
-    public static func delete() {
+    public static func delete(slot: Slot = .windowsBridge) {
         let query: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: service,
-            kSecAttrAccount as String: account,
+            kSecAttrAccount as String: slot.rawValue,
         ]
         SecItemDelete(query as CFDictionary)
     }

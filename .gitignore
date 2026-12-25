@@ -27,9 +27,11 @@ local-voice/m0_benchmark_result.json
 **/.pytest_cache/
 *.pyc
 
-# iOS / SwiftPM build artifacts
+# iOS / SwiftPM / macOS build artifacts
+.DS_Store
 ios/.build/
 ios/**/.build/
 ios/**/.swiftpm/
+**/xcuserdata/
 DerivedData/
 *.xcuserstate

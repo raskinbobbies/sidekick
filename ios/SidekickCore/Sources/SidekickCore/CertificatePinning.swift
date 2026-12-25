@@ -3,9 +3,16 @@ import Foundation
 import Network
 import Security
 
-/// Parsed representation of `sidekick://pair?v=1&id=...&host=...&port=...&cert=...&code=...&exp=...`
+/// Target server role encoded in `sidekick://pair` QR payloads.
+public enum SidekickPairingRole: String, Codable, Equatable, Sendable {
+    case bridge
+    case voice
+}
+
+/// Parsed representation of `sidekick://pair?v=1[&role=bridge|voice]&id=...&host=...&port=...&cert=...&code=...&exp=...`
 public struct SidekickPairingPayload: Equatable, Sendable {
     public let version: Int
+    public let role: SidekickPairingRole
     public let bridgeId: String
     public let host: String
     public let port: UInt16
@@ -64,8 +71,11 @@ public struct SidekickPairingPayload: Equatable, Sendable {
             throw ParseError.expired
         }
 
+        let role = map["role"].flatMap(SidekickPairingRole.init(rawValue:)) ?? .bridge
+
         return SidekickPairingPayload(
             version: version,
+            role: role,
             bridgeId: bridgeId,
             host: host,
             port: port,

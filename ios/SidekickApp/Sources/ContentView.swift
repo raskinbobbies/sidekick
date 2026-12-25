@@ -5,10 +5,15 @@ struct ContentView: View {
     @ObservedObject var model: SidekickAppModel
     @State private var showScanner = false
     @State private var manualPairUri = ""
-    @State private var manualHost = ""
+    @State private var manualBridgeHost = ""
+    @State private var manualVoiceHost = ""
+    @State private var voiceTextPrompt = ""
 
     var body: some View {
         TabView {
+            voiceTab
+                .tabItem { Label("Voice", systemImage: "mic.fill") }
+
             threadsTab
                 .tabItem { Label("Threads", systemImage: "list.bullet.rectangle") }
 
@@ -57,6 +62,134 @@ struct ContentView: View {
                     }
                 }
             }
+        }
+    }
+
+    private var voiceTab: some View {
+        NavigationStack {
+            VStack(spacing: 12) {
+                VStack(spacing: 8) {
+                    HStack {
+                        Circle()
+                            .fill(model.isVoiceSessionActive ? Color.green : Color.gray)
+                            .frame(width: 10, height: 10)
+                        Text(model.voiceStatusText)
+                            .font(.footnote)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(2)
+                        Spacer()
+                        Text(String(format: "%.0f dBFS", model.currentDbfs))
+                            .font(.caption.monospacedDigit())
+                            .foregroundStyle(.secondary)
+                    }
+
+                    Picker("Engine", selection: $model.selectedEngineKind) {
+                        ForEach(VoiceEngineKind.allCases, id: \.self) { kind in
+                            Text(kind.displayName).tag(kind)
+                        }
+                    }
+                    .pickerStyle(.segmented)
+
+                    Picker("Mode", selection: Binding(
+                        get: { model.listeningMode },
+                        set: { mode in Task { await model.updateListeningMode(mode) } }
+                    )) {
+                        ForEach(VoiceListeningMode.allCases, id: \.self) { mode in
+                            Text(mode.displayName).tag(mode)
+                        }
+                    }
+                    .pickerStyle(.segmented)
+                }
+                .padding(.horizontal)
+
+                if model.audioStalled {
+                    Text("Zero-buffer mic stall detected — tap Start/Restart session.")
+                        .font(.caption)
+                        .foregroundStyle(.orange)
+                        .padding(.horizontal)
+                }
+
+                ScrollView {
+                    LazyVStack(alignment: .leading, spacing: 8) {
+                        if model.voiceTranscript.isEmpty {
+                            Text("Start a voice session to talk to your Windows T3 threads via JK M5.")
+                                .font(.callout)
+                                .foregroundStyle(.secondary)
+                                .padding(.top, 24)
+                        }
+                        ForEach(model.voiceTranscript) { entry in
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(entry.speaker.uppercased())
+                                    .font(.caption2.bold())
+                                    .foregroundStyle(entry.speaker == "Tool" ? .orange : (entry.speaker == "Sidekick" ? .green : .blue))
+                                Text(entry.text)
+                                    .font(.callout)
+                            }
+                            .padding(10)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .background(Color(.secondarySystemBackground))
+                            .clipShape(RoundedRectangle(cornerRadius: 10))
+                        }
+                    }
+                    .padding(.horizontal)
+                }
+
+                HStack(spacing: 8) {
+                    TextField("Or type a turn…", text: $voiceTextPrompt)
+                        .textFieldStyle(.roundedBorder)
+                    Button("Send") {
+                        let text = voiceTextPrompt
+                        voiceTextPrompt = ""
+                        Task { await model.sendVoiceTextPrompt(text) }
+                    }
+                    .disabled(!model.isVoiceSessionActive || voiceTextPrompt.isEmpty)
+                }
+                .padding(.horizontal)
+
+                HStack(spacing: 12) {
+                    Button {
+                        Task {
+                            if model.isVoiceSessionActive {
+                                await model.stopVoiceSession()
+                            } else {
+                                await model.startVoiceSession()
+                            }
+                        }
+                    } label: {
+                        Text(model.isVoiceSessionActive ? "End Session" : "Start Voice")
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 14)
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .tint(model.isVoiceSessionActive ? .red : .green)
+
+                    if model.isVoiceSessionActive && model.listeningMode == .tapToTalk {
+                        Button {
+                            Task { await model.toggleTapToTalk() }
+                        } label: {
+                            Label(model.isTalkingHold ? "Send Turn" : "Tap to Talk", systemImage: model.isTalkingHold ? "stop.circle.fill" : "mic.fill")
+                                .frame(maxWidth: .infinity)
+                                .padding(.vertical, 14)
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .tint(model.isTalkingHold ? .orange : .blue)
+                    }
+
+                    if model.isVoiceSessionActive {
+                        Button {
+                            Task { await model.interruptVoiceTurn() }
+                        } label: {
+                            Image(systemName: "hand.raised.fill")
+                                .padding(.vertical, 14)
+                                .padding(.horizontal, 12)
+                        }
+                        .buttonStyle(.bordered)
+                    }
+                }
+                .padding(.horizontal)
+                .padding(.bottom, 10)
+            }
+            .navigationTitle("Sidekick Voice")
         }
     }
 
@@ -112,7 +245,7 @@ struct ContentView: View {
                     }
                 }
             }
-            .navigationTitle("Sidekick")
+            .navigationTitle("Threads")
             .searchable(text: $model.filterText, prompt: "Filter threads")
             .onSubmit(of: .search) { Task { await model.refreshThreads() } }
             .toolbar {
@@ -175,7 +308,7 @@ struct ContentView: View {
     private var connectTab: some View {
         NavigationStack {
             Form {
-                Section("Bridge Status") {
+                Section("Windows PC Bridge (TCP 43847)") {
                     Text(model.statusText)
                     if let cfg = model.pairedConfig {
                         Text("Bridge ID: \(cfg.bridgeId)").font(.caption).foregroundStyle(.secondary)
@@ -184,19 +317,37 @@ struct ContentView: View {
                             Task { await model.connectAndRefresh() }
                         }
                         HStack {
-                            TextField("Update LAN IP (keeps pin)", text: $manualHost)
+                            TextField("Update Windows LAN IP", text: $manualBridgeHost)
                                 .keyboardType(.decimalPad)
                             Button("Save") {
-                                Task { await model.updateHostManually(manualHost) }
+                                Task { await model.updateHostManually(manualBridgeHost, slot: .windowsBridge) }
                             }
                         }
-                        Button("Unpair iPhone", role: .destructive) {
-                            Task { await model.unpair() }
+                        Button("Unpair Windows PC", role: .destructive) {
+                            Task { await model.unpair(slot: .windowsBridge) }
                         }
                     }
                 }
 
-                Section("Pair New Windows PC") {
+                Section("JK M5 Local Voice Server (TCP 43848)") {
+                    Text(model.voiceStatusText)
+                    if let vcfg = model.pairedVoiceConfig {
+                        Text("Server ID: \(vcfg.bridgeId)").font(.caption).foregroundStyle(.secondary)
+                        Text("Cert Pin: \(vcfg.certLeafDerSha256Hex.prefix(16))…").font(.caption).monospaced().foregroundStyle(.secondary)
+                        HStack {
+                            TextField("Update Mac LAN IP", text: $manualVoiceHost)
+                                .keyboardType(.decimalPad)
+                            Button("Save") {
+                                Task { await model.updateHostManually(manualVoiceHost, slot: .localVoiceServer) }
+                            }
+                        }
+                        Button("Unpair Voice Server", role: .destructive) {
+                            Task { await model.unpair(slot: .localVoiceServer) }
+                        }
+                    }
+                }
+
+                Section("Pair Windows PC or JK M5 Voice Server") {
                     Button("Scan Pairing QR Code") {
                         showScanner = true
                     }

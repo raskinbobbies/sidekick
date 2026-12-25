@@ -36,6 +36,26 @@ public struct SidekickThread: Codable, Equatable, Identifiable, Sendable {
     public let visibleInSidebar: Bool
 
     public var id: String { handle }
+
+    public init(
+        handle: String,
+        title: String,
+        project: String,
+        status: String,
+        active: Bool,
+        pinned: Bool,
+        needsAttention: Bool,
+        visibleInSidebar: Bool
+    ) {
+        self.handle = handle
+        self.title = title
+        self.project = project
+        self.status = status
+        self.active = active
+        self.pinned = pinned
+        self.needsAttention = needsAttention
+        self.visibleInSidebar = visibleInSidebar
+    }
 }
 
 public struct SidekickThreadMessage: Codable, Equatable, Sendable {

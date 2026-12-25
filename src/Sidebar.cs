@@ -97,14 +97,22 @@ internal static class Sidebar
         return result;
     }
     private sealed record Item(AutomationElement Element, ThreadRow Row, string Label);
-    private static Item[] Read(nint handle)
+
+    private static readonly object CacheSync = new();
+    private static nint cachedWindow;
+    private static AutomationElement? cachedSidebarRoot;
+    private static Item[] cachedItems = [];
+
+    private static bool IsActiveClass(string? className)
+        => !string.IsNullOrEmpty(className) && className.Split(' ').Contains("bg-sidebar-row-active");
+
+    private static Item[] ReadFromRoot(AutomationElement searchRoot)
     {
-        var root = AutomationElement.FromHandle(handle);
         var request = new CacheRequest();
         request.Add(AutomationElement.NameProperty);
         request.Add(AutomationElement.ClassNameProperty);
         using var cache = request.Activate();
-        var buttons = root.FindAll(TreeScope.Descendants, new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Button));
+        var buttons = searchRoot.FindAll(TreeScope.Descendants, new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Button));
         var items = new List<Item>();
         foreach (AutomationElement b in buttons)
         {
@@ -112,10 +120,83 @@ internal static class Sidebar
             if (!style.StartsWith("group/sidebar-row ", StringComparison.Ordinal)) continue;
             string label = b.Cached.Name;
             if (string.IsNullOrWhiteSpace(label)) continue;
-            items.Add(new(b, ThreadRow.Parse(label, style.Split(' ').Contains("bg-sidebar-row-active")), label));
+            items.Add(new(b, ThreadRow.Parse(label, IsActiveClass(style)), label));
         }
         return items.ToArray();
     }
+
+    // Walks up from sidebar rows to find the smallest common container (avoiding crawling
+    // the entire Electron chat-history DOM on every snapshot).
+    private static AutomationElement? TryFindSidebarContainer(nint handle, Item[] items)
+    {
+        if (items.Length == 0) return null;
+        try
+        {
+            var walker = TreeWalker.RawViewWalker;
+            var windowRoot = AutomationElement.FromHandle(handle);
+            // Walk up to 6 ancestors from the first row; pick the highest container that
+            // still sits below the window root (typically the sidebar <aside>/nav container)
+            // and verify it contains all discovered rows.
+            var candidates = new List<AutomationElement>();
+            var cur = walker.GetParent(items[0].Element);
+            for (int depth = 0; depth < 8 && cur != null && !Automation.Compare(cur, windowRoot); depth++)
+            {
+                candidates.Add(cur);
+                cur = walker.GetParent(cur);
+            }
+            for (int i = candidates.Count - 1; i >= 0; i--)
+            {
+                var candidate = candidates[i];
+                var check = ReadFromRoot(candidate);
+                if (check.Length >= items.Length)
+                    return candidate;
+            }
+        }
+        catch { }
+        return null;
+    }
+
+    private static Item[] Read(nint handle)
+    {
+        AutomationElement? scopedRoot;
+        lock (CacheSync)
+        {
+            scopedRoot = cachedWindow == handle ? cachedSidebarRoot : null;
+        }
+
+        if (scopedRoot != null)
+        {
+            try
+            {
+                var fastItems = ReadFromRoot(scopedRoot);
+                if (fastItems.Length > 0)
+                {
+                    lock (CacheSync)
+                    {
+                        cachedWindow = handle;
+                        cachedItems = fastItems;
+                    }
+                    return fastItems;
+                }
+            }
+            catch
+            {
+                // Scoped sidebar element invalidated (e.g., T3 reloaded); fall back to full window.
+            }
+        }
+
+        var root = AutomationElement.FromHandle(handle);
+        var items = ReadFromRoot(root);
+        var container = items.Length > 0 ? TryFindSidebarContainer(handle, items) : null;
+        lock (CacheSync)
+        {
+            cachedWindow = handle;
+            cachedSidebarRoot = container;
+            cachedItems = items;
+        }
+        return items;
+    }
+
     // Always run UI Automation off the WPF dispatcher. Chromium can take a moment
     // to expose its tree after the first accessibility query.
     private static Item[] Available(nint h, CancellationToken token)
@@ -142,9 +223,73 @@ internal static class Sidebar
         if (Array.FindLastIndex(rows, r => r.Key == key) != match) throw new InvalidOperationException("Two threads have the same name.");
         return match;
     }
+
+    private static ThreadRow[]? TryFastSwitch(nint window, int delta, string? key, string[]? pins, CancellationToken token)
+    {
+        Item[] items;
+        lock (CacheSync)
+        {
+            if (cachedWindow != window || cachedItems.Length == 0) return null;
+            items = cachedItems;
+        }
+
+        var rows = items.Select(x => x.Row).ToArray();
+        int idx;
+        try { idx = Choose(rows, delta, key, pins); }
+        catch { return null; }
+
+        var pick = items[idx];
+        try
+        {
+            var currentName = pick.Element.Current.Name;
+            var currentClass = pick.Element.Current.ClassName;
+            if (currentName != pick.Label || !currentClass.StartsWith("group/sidebar-row ", StringComparison.Ordinal))
+                return null;
+            if (IsActiveClass(currentClass))
+                return UpdateCachedActive(window, items, pick.Row.Key);
+            if (!pick.Element.TryGetCurrentPattern(InvokePattern.Pattern, out var action))
+                return null;
+
+            token.ThrowIfCancellationRequested();
+            var before = Native.GetForegroundWindow();
+            ((InvokePattern)action).Invoke();
+
+            // Fast single-element confirmation (~15-30 ms) without re-crawling the full DOM.
+            for (int i = 0; i < 35; i++)
+            {
+                Thread.Sleep(15);
+                token.ThrowIfCancellationRequested();
+                if (before != window && Native.GetForegroundWindow() == window) throw new FocusChangedException();
+                if (IsActiveClass(pick.Element.Current.ClassName))
+                    return UpdateCachedActive(window, items, pick.Row.Key);
+            }
+            return null;
+        }
+        catch (FocusChangedException) { throw; }
+        catch (OperationCanceledException) { throw; }
+        catch
+        {
+            return null; // Stale cached element; fall back to fresh sidebar read.
+        }
+    }
+
+    private static ThreadRow[] UpdateCachedActive(nint window, Item[] items, string activeKey)
+    {
+        var updated = items.Select(x => x with { Row = x.Row with { Active = x.Row.Key == activeKey } }).ToArray();
+        lock (CacheSync)
+        {
+            if (cachedWindow == window) cachedItems = updated;
+        }
+        return updated.Select(x => x.Row).ToArray();
+    }
+
     public static ThreadRow[] Switch(int delta, string? key, string[]? pins, CancellationToken token)
     {
         nint window = Desktop();
+        // Fast path: invoke cached AutomationElement directly and confirm via single property read.
+        if (TryFastSwitch(window, delta, key, pins, token) is { } fastRows)
+            return fastRows;
+
         var items = Available(window, token);
         var rows = items.Select(x => x.Row).ToArray();
         var pick = items[Choose(rows, delta, key, pins)];
@@ -156,13 +301,22 @@ internal static class Sidebar
         token.ThrowIfCancellationRequested();
         var before = Native.GetForegroundWindow();
         ((InvokePattern)action).Invoke();
-        for (int i = 0; i < 7; i++)
+        for (int i = 0; i < 35; i++)
         {
-            Thread.Sleep(90);
+            Thread.Sleep(15);
             token.ThrowIfCancellationRequested();
-            var after = Read(window);
             if (before != window && Native.GetForegroundWindow() == window) throw new FocusChangedException();
-            if (after.Any(x => x.Row.Active && x.Row.Key == pick.Row.Key)) return after.Select(x => x.Row).ToArray();
+            try
+            {
+                if (IsActiveClass(pick.Element.Current.ClassName))
+                    return UpdateCachedActive(window, items, pick.Row.Key);
+            }
+            catch
+            {
+                var after = Read(window);
+                if (after.Any(x => x.Row.Active && x.Row.Key == pick.Row.Key))
+                    return after.Select(x => x.Row).ToArray();
+            }
         }
         throw new InvalidOperationException("T3 selection was not confirmed.");
     }
