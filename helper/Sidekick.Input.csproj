@@ -1,0 +1,12 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <TargetFramework>net10.0-windows</TargetFramework>
+    <Nullable>enable</Nullable>
+    <AssemblyName>Sidekick.Input</AssemblyName>
+    <ApplicationIcon>../src/Sidekick.ico</ApplicationIcon>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Include="../src/AssistProtocol.cs" Link="AssistProtocol.cs"/>
+  </ItemGroup>
+</Project>

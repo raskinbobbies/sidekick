@@ -1,0 +1,168 @@
+<Window x:Class="Sidekick.MainWindow" xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation" xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+ xmlns:local="clr-namespace:Sidekick" Title="Sidekick" Width="632" Height="672" ResizeMode="CanMinimize" WindowStartupLocation="CenterScreen"
+ FontFamily="Segoe UI" FontSize="14" Foreground="#F4F6F7" Background="#121419" UseLayoutRounding="True">
+ <Window.Resources>
+  <SolidColorBrush x:Key="Accent" Color="#C1F783"/>
+  <SolidColorBrush x:Key="Muted" Color="#A5ADBC"/>
+  <Style TargetType="Button">
+   <Setter Property="Background" Value="#2A2F38"/><Setter Property="Foreground" Value="#F3F5F8"/>
+   <Setter Property="FontWeight" Value="SemiBold"/><Setter Property="Padding" Value="16,9"/><Setter Property="Cursor" Value="Hand"/>
+   <Setter Property="Template"><Setter.Value><ControlTemplate TargetType="Button">
+    <Border x:Name="Box" CornerRadius="9" Background="{TemplateBinding Background}" Padding="{TemplateBinding Padding}">
+     <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"/>
+    </Border>
+    <ControlTemplate.Triggers>
+     <Trigger Property="IsMouseOver" Value="True"><Setter TargetName="Box" Property="Opacity" Value=".83"/></Trigger>
+     <Trigger Property="IsPressed" Value="True"><Setter TargetName="Box" Property="Opacity" Value=".62"/></Trigger>
+     <Trigger Property="IsEnabled" Value="False"><Setter TargetName="Box" Property="Opacity" Value=".42"/></Trigger>
+    </ControlTemplate.Triggers>
+   </ControlTemplate></Setter.Value></Setter>
+  </Style>
+  <Style TargetType="CheckBox">
+   <Setter Property="Cursor" Value="Hand"/>
+   <Setter Property="Template"><Setter.Value><ControlTemplate TargetType="CheckBox">
+    <Border x:Name="Track" Width="40" Height="23" CornerRadius="12" Background="#454C57">
+     <Ellipse x:Name="Thumb" Width="17" Height="17" Margin="3" HorizontalAlignment="Left" Fill="White"/>
+    </Border>
+    <ControlTemplate.Triggers><Trigger Property="IsChecked" Value="True">
+     <Setter TargetName="Thumb" Property="HorizontalAlignment" Value="Right"/><Setter TargetName="Thumb" Property="Fill" Value="#132116"/>
+     <Setter TargetName="Track" Property="Background" Value="{StaticResource Accent}"/>
+    </Trigger></ControlTemplate.Triggers>
+   </ControlTemplate></Setter.Value></Setter>
+  </Style>
+  <Style TargetType="ComboBoxItem">
+   <Setter Property="Foreground" Value="White"/><Setter Property="Background" Value="Transparent"/>
+   <Setter Property="Template"><Setter.Value><ControlTemplate TargetType="ComboBoxItem">
+    <Border x:Name="Row" Background="{TemplateBinding Background}" Padding="10,6" CornerRadius="4"><ContentPresenter/></Border>
+    <ControlTemplate.Triggers><Trigger Property="IsHighlighted" Value="True"><Setter TargetName="Row" Property="Background" Value="#454E5C"/></Trigger></ControlTemplate.Triggers>
+   </ControlTemplate></Setter.Value></Setter>
+  </Style>
+  <Style TargetType="ComboBox">
+   <Setter Property="Height" Value="34"/><Setter Property="Foreground" Value="#F2F5F9"/><Setter Property="Cursor" Value="Hand"/>
+   <Setter Property="Template"><Setter.Value><ControlTemplate TargetType="ComboBox"><Grid>
+    <ToggleButton Focusable="False" IsChecked="{Binding IsDropDownOpen,Mode=TwoWay,RelativeSource={RelativeSource TemplatedParent}}">
+     <ToggleButton.Template><ControlTemplate TargetType="ToggleButton">
+      <Border Background="#292E37" BorderBrush="#39404B" BorderThickness="1" CornerRadius="8"/>
+     </ControlTemplate></ToggleButton.Template>
+    </ToggleButton>
+    <ContentPresenter IsHitTestVisible="False" Content="{TemplateBinding SelectionBoxItem}" VerticalAlignment="Center" Margin="11,0,25,0"/>
+    <Path Data="M0,0 L4,4 8,0" Stroke="#BFC6D0" StrokeThickness="1.5" HorizontalAlignment="Right" VerticalAlignment="Center" Margin="0,0,11,0" IsHitTestVisible="False"/>
+    <Popup x:Name="PART_Popup" IsOpen="{TemplateBinding IsDropDownOpen}" Placement="Bottom" AllowsTransparency="True" Focusable="False">
+     <Border Background="#252A33" BorderBrush="#48505D" BorderThickness="1" CornerRadius="7" Padding="3" MinWidth="{Binding ActualWidth,RelativeSource={RelativeSource TemplatedParent}}">
+      <ScrollViewer MaxHeight="228"><ItemsPresenter/></ScrollViewer>
+     </Border>
+    </Popup>
+   </Grid></ControlTemplate></Setter.Value></Setter>
+  </Style>
+  <Style x:Key="Small" TargetType="TextBlock"><Setter Property="Foreground" Value="{StaticResource Muted}"/><Setter Property="FontSize" Value="12"/><Setter Property="VerticalAlignment" Value="Center"/></Style>
+  <Style x:Key="Label" TargetType="TextBlock"><Setter Property="VerticalAlignment" Value="Center"/><Setter Property="FontWeight" Value="SemiBold"/></Style>
+ </Window.Resources>
+ <Grid Margin="28,20,28,22">
+  <Grid.RowDefinitions><RowDefinition Height="46"/><RowDefinition Height="154"/><RowDefinition Height="53"/><RowDefinition/><RowDefinition Height="57"/></Grid.RowDefinitions>
+  <StackPanel Orientation="Horizontal" VerticalAlignment="Top">
+   <Path Data="M1,12 V18 M7,7 V23 M13,3 V27 M19,8 V22 M25,12 V18" Stroke="{StaticResource Accent}" StrokeThickness="3.5" StrokeStartLineCap="Round" StrokeEndLineCap="Round" Margin="1,0,13,0"/>
+   <TextBlock Text="Sidekick" FontSize="24" FontWeight="SemiBold"/>
+   <Border CornerRadius="5" Background="#2A3039" Margin="12,3,0,0" Padding="8,3" VerticalAlignment="Center"><TextBlock Text="T3 CODE" FontWeight="Bold" FontSize="10" Foreground="#C9CFD9"/></Border>
+  </StackPanel>
+  <Button Content="Hide to tray  ↘" Click="ToTray" HorizontalAlignment="Right" VerticalAlignment="Top" Padding="12,7" FontSize="13"/>
+  <Border Grid.Row="1" CornerRadius="16" BorderBrush="#343C42" BorderThickness="1" ClipToBounds="True">
+   <Border.Background><RadialGradientBrush RadiusX=".65" RadiusY="1.3"><GradientStop Color="#304539"/><GradientStop Color="#1C2228" Offset="1"/></RadialGradientBrush></Border.Background>
+   <Grid>
+    <Rectangle RadiusX="16" RadiusY="16" IsHitTestVisible="False">
+     <Rectangle.Fill><DrawingBrush TileMode="Tile" Viewport="0,0,15,15" ViewportUnits="Absolute" Viewbox="0,0,15,15" ViewboxUnits="Absolute">
+      <DrawingBrush.Drawing><GeometryDrawing Brush="#337B9B88"><GeometryDrawing.Geometry><EllipseGeometry Center="7,7" RadiusX="1" RadiusY="1"/></GeometryDrawing.Geometry></GeometryDrawing></DrawingBrush.Drawing>
+     </DrawingBrush></Rectangle.Fill>
+    </Rectangle>
+    <StackPanel VerticalAlignment="Center">
+     <Grid Width="404" Height="68">
+      <local:Badge x:Name="Preview"/>
+      <Border x:Name="PreviewGrip" Width="24" Height="44" HorizontalAlignment="Left" Margin="5,0,0,0" IsHitTestVisible="False"/>
+      <Border x:Name="PreviewMic" Width="48" Height="48" HorizontalAlignment="Right" Margin="0,0,10,0" Cursor="Hand" MouseLeftButtonUp="PreviewPress"/>
+      <Border x:Name="PreviewCancel" Width="32" Height="32" HorizontalAlignment="Right" Margin="0,0,67,0" Cursor="Hand" MouseLeftButtonUp="PreviewDiscard"/>
+      <Button Name="PreviousButton" Width="38" Height="38" Background="Transparent" Padding="0" Margin="0,0,110,0" HorizontalAlignment="Right" Click="PreviousClick" ToolTip="Previous thread (F10)" AutomationProperties.Name="Previous thread"/>
+      <Button Name="NextButton" Width="38" Height="38" Background="Transparent" Padding="0" Margin="0,0,66,0" HorizontalAlignment="Right" Click="NextClick" ToolTip="Next thread (F9)" AutomationProperties.Name="Next thread"/>
+     </Grid>
+     <TextBlock Text="F10  Previous     /     F9  Next     /     F8  Mic test only" Foreground="#C0CCC6" FontSize="13" Margin="0,13,0,0" HorizontalAlignment="Center"/>
+    </StackPanel>
+   </Grid>
+  </Border>
+  <StackPanel Grid.Row="2" Orientation="Horizontal" VerticalAlignment="Center">
+   <Button Name="ThreadsTab" Content="Threads" Click="TabClick" Background="Transparent" Foreground="{StaticResource Accent}" Padding="0,6,22,6"/>
+   <Button Name="InboxTab" Content="Inbox" Click="TabClick" Background="Transparent" Foreground="{StaticResource Muted}" Padding="0,6,22,6"/>
+   <Button Name="ControlsTab" Content="Controls" Click="TabClick" Background="Transparent" Foreground="{StaticResource Accent}" Padding="0,6,24,6"/>
+   <Button Name="TestTab" Content="Focus test" Click="TabClick" Background="Transparent" Foreground="{StaticResource Muted}" Padding="0,6,24,6"/>
+  </StackPanel>
+  <TextBlock Name="Counts" Grid.Row="2" Style="{StaticResource Small}" HorizontalAlignment="Right" Visibility="Collapsed"/>
+  <TextBlock Name="WatchStatus" Grid.Row="2" Style="{StaticResource Small}" HorizontalAlignment="Right"/>
+  <Grid Name="ThreadsPanel" Grid.Row="3">
+   <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="*"/><RowDefinition Height="36"/><RowDefinition Height="21"/></Grid.RowDefinitions>
+   <DockPanel Margin="0,0,0,8">
+    <Button Name="ConnectButton" DockPanel.Dock="Right" Margin="8,0,0,0" Content="Connect read-only" FontSize="12" Click="ConnectClick"/>
+    <TextBox Name="Filter" Foreground="White" CaretBrush="White" Background="#232933" BorderBrush="#414652" Padding="10,0" VerticalContentAlignment="Center" TextChanged="FilterChanged" AutomationProperties.Name="Filter threads"/>
+   </DockPanel>
+   <TextBlock Name="SearchHint" Text="Search threads and projects" IsHitTestVisible="False" Style="{StaticResource Small}" Margin="11,0,0,8"/>
+   <ScrollViewer Grid.Row="1" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled" Name="ThreadScroll">
+    <StackPanel Name="ThreadItems"/>
+   </ScrollViewer>
+   <DockPanel Grid.Row="2">
+    <CheckBox Name="Follow" VerticalAlignment="Center" Click="FollowClick" AutomationProperties.Name="Follow context"/>
+    <TextBlock Text="Follow context" Margin="8,0,10,0" Style="{StaticResource Small}" ToolTip="Show the discussion’s referenced thread and important alerts. Paused during manual navigation."/>
+    <Button Name="SourceButton" Click="SourceClick" DockPanel.Dock="Right" Content="Paste discussion link" FontSize="12" Padding="10,5" VerticalAlignment="Center"/>
+    <TextBlock Name="SourceName" Margin="0,0,8,0" TextTrimming="CharacterEllipsis" Style="{StaticResource Small}"/>
+   </DockPanel>
+   <TextBlock Grid.Row="3" Name="ThreadHint" TextTrimming="CharacterEllipsis" Style="{StaticResource Small}"/>
+  </Grid>
+  <Grid Name="InboxPanel" Grid.Row="3" Visibility="Collapsed">
+   <Grid.RowDefinitions><RowDefinition Height="34"/><RowDefinition/></Grid.RowDefinitions>
+   <TextBlock Name="Digest" Style="{StaticResource Small}"/>
+   <Button Click="ClearInbox" Content="Clear history" HorizontalAlignment="Right" FontSize="12" Padding="12,5"/>
+   <ScrollViewer Grid.Row="1" VerticalScrollBarVisibility="Auto"><StackPanel Name="Notices"/></ScrollViewer>
+  </Grid>
+  <Grid Name="SettingsPanel" Grid.Row="3">
+   <Grid.RowDefinitions><RowDefinition/><RowDefinition/><RowDefinition/><RowDefinition/><RowDefinition/></Grid.RowDefinitions>
+   <TextBlock Text="Mic test" Style="{StaticResource Label}"/>
+   <StackPanel Orientation="Horizontal" HorizontalAlignment="Right">
+    <TextBlock Text="Game input" Style="{StaticResource Small}" Margin="0,0,9,0"/>
+    <CheckBox Name="GameInput" Margin="0,0,18,0" VerticalAlignment="Center" AutomationProperties.Name="Game input" ToolTip="Also detect the selected key through Windows Raw Input, even with modifiers held. Games may still receive it."/>
+    <ComboBox Name="Primary" Width="108" AutomationProperties.Name="Voice shortcut"/>
+   </StackPanel>
+   <TextBlock Grid.Row="1" Text="Discard test" Style="{StaticResource Label}"/>
+   <ComboBox Grid.Row="1" Name="Discard" Width="108" HorizontalAlignment="Right" AutomationProperties.Name="Discard shortcut"/>
+   <TextBlock Grid.Row="2" Text="Escape to send" Style="{StaticResource Label}"/>
+   <StackPanel Grid.Row="2" Orientation="Horizontal" HorizontalAlignment="Right">
+    <TextBlock Text="Only while listening" Style="{StaticResource Small}" Margin="0,0,16,0"/>
+    <CheckBox Name="Escape" VerticalAlignment="Center" AutomationProperties.Name="Escape to send"/>
+   </StackPanel>
+   <TextBlock Grid.Row="3" Text="Clickable microphone" Style="{StaticResource Label}"/>
+   <TextBlock Grid.Row="3" Text="Drag the grip or mic to move" HorizontalAlignment="Right" Margin="0,0,56,0" Style="{StaticResource Small}"/>
+   <CheckBox Grid.Row="3" Name="Clickable" VerticalAlignment="Center" HorizontalAlignment="Right" AutomationProperties.Name="Clickable microphone"/>
+   <TextBlock Grid.Row="4" Text="Overlay position" Style="{StaticResource Label}"/>
+   <StackPanel Grid.Row="4" Orientation="Horizontal" HorizontalAlignment="Right">
+    <ComboBox Name="Display" Width="117" AutomationProperties.Name="Display"/>
+    <ComboBox Name="Corner" Width="142" Margin="8,0,8,0" AutomationProperties.Name="Position"/>
+    <Button Name="MoveButton" Content="Move" Click="MoveClick" FontSize="13" Padding="13,8" VerticalAlignment="Center"/>
+   </StackPanel>
+  </Grid>
+  <StackPanel Name="TestsPanel" Grid.Row="3" Visibility="Collapsed">
+   <TextBlock Text="Hold an arrow key while testing the overlay." FontWeight="SemiBold"/>
+   <TextBlock Name="KeyStats" Style="{StaticResource Small}" Margin="0,6,0,13"/>
+   <StackPanel Orientation="Horizontal">
+    <ComboBox Name="TrialType" Width="208" AutomationProperties.Name="Test type"/>
+    <TextBox Name="Thread" Margin="10,0,0,0" Width="248" Background="#232933" BorderBrush="#414652" Foreground="White" VerticalContentAlignment="Center" Padding="8,0" AutomationProperties.Name="Optional T3 thread ID" Visibility="Collapsed"/>
+   </StackPanel>
+   <TextBlock Name="TrialHint" Style="{StaticResource Small}" Margin="0,9,0,12" TextWrapping="Wrap"/>
+   <StackPanel Orientation="Horizontal">
+    <Button Name="RunTrial" Click="TrialClick" Content="Start test"/>
+    <Button Margin="10,0,0,0" Content="Reset counters" Click="ResetClick"/>
+   </StackPanel>
+   <TextBlock Name="Report" Margin="0,14,0,0" Foreground="{StaticResource Accent}" TextWrapping="Wrap" FontSize="13"/>
+   <TextBlock Name="InputReport" Style="{StaticResource Small}" Margin="0,6,0,0"/>
+  </StackPanel>
+  <Border Grid.Row="4" BorderThickness="0,1,0,0" BorderBrush="#30353F" Padding="0,14,0,0">
+   <DockPanel>
+    <Button Name="Start" Content="Start overlay" Click="StartClick" Background="{StaticResource Accent}" Foreground="#12220F" DockPanel.Dock="Right" Width="148"/>
+    <TextBlock Name="Status" VerticalAlignment="Center" FontSize="13" Foreground="#C4CCD6" TextWrapping="Wrap" Margin="0,0,10,0"/>
+   </DockPanel>
+  </Border>
+ </Grid>
+</Window>

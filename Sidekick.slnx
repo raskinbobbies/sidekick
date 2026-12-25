@@ -1,0 +1,11 @@
+<Solution>
+  <Folder Name="/helper/">
+    <Project Path="helper/Sidekick.Input.csproj" />
+  </Folder>
+  <Folder Name="/src/">
+    <Project Path="src/Sidekick.csproj" />
+  </Folder>
+  <Folder Name="/tests/">
+    <Project Path="tests/Sidekick.Tests.csproj" />
+  </Folder>
+</Solution>

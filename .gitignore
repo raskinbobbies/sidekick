@@ -1,0 +1,21 @@
+bin/
+obj/
+artifacts/
+.vs/
+*.user
+*.suo
+*.log
+*.tmp
+*.zip
+*.exe
+.env*
+controls.json
+threads.json
+checks.txt
+sidebar-check.txt
+controls.png
+focus.png
+threads.png
+# Local planning notes and review history
+/ARCHITECTURE.md
+/COUNCIL.md

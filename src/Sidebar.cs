@@ -1,0 +1,160 @@
+using System;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.Linq;
+using System.Runtime.InteropServices;
+using System.Threading;
+using System.Windows.Automation;
+
+namespace Sidekick;
+
+internal sealed record ThreadRow(string Title, string Project, string Status, bool Active = false, string? Id = null,
+    string? Run = null, string? EnvironmentId = null)
+{
+    public string Key => Project + "\n" + Title;
+    public string Identity => Id == null ? Key : EnvironmentId + "/" + Id;
+    public static ThreadRow Parse(string label, bool active)
+    {
+        int end = label.LastIndexOf(", ", StringComparison.Ordinal);
+        var project = end < 0 ? "" : label[(end + 2)..];
+        var title = end < 0 ? label : label[..end];
+        string state = "No status";
+        int index = title.LastIndexOf(", ", StringComparison.Ordinal);
+        if (index > 0 && title[(index + 2)..] is "Working" or "Done" or "Failed" or "Waiting" or "Approval" or "Input" or "Pending" or "Setting up" or "Goal" or "Needs you" or "Request" or "Limited" or "Woke")
+        {
+            state = title[(index + 2)..];
+            title = title[..index];
+        }
+        return new(title, project, state, active);
+    }
+
+    public static ThreadRow FromStatus(string title, string project, string status, string id, string? run, string environment, bool waiting)
+        => new(title, project, waiting ? "Needs input" : status switch
+        {
+            "running" => "Working",
+            "completed" => "Done",
+            "failed" => "Failed",
+            "waiting" => "Waiting",
+            "queued" => "Queued",
+            "idle" => "Idle",
+            "interrupted" => "Interrupted",
+            "cancelled" => "Cancelled",
+            "starting" or "preparing" => "Starting",
+            _ => "No status"
+        }, false, id, run, environment);
+
+    public bool NeedsAttention => Status is "Approval" or "Input" or "Needs you" or "Request" or "Limited" or "Needs input" or "Failed";
+}
+
+internal sealed class FocusChangedException() : InvalidOperationException("Switching paused because T3 took focus.");
+
+internal static class Sidebar
+{
+    private delegate bool WindowCallback(nint hwnd, nint data);
+    [DllImport("user32.dll")] private static extern bool EnumWindows(WindowCallback callback, nint data);
+    [DllImport("user32.dll")] private static extern bool IsWindowVisible(nint hwnd);
+    [DllImport("user32.dll")] private static extern uint GetWindowThreadProcessId(nint hwnd, out int pid);
+
+    public static bool IsForeground()
+    {
+        GetWindowThreadProcessId(Native.GetForegroundWindow(), out int pid);
+        try { using var p = Process.GetProcessById(pid); return p.ProcessName is "T3 Code" or "T3 Code (Beta)"; }
+        catch (ArgumentException) { return true; }
+        catch (InvalidOperationException) { return true; }
+    }
+
+    private static nint Desktop()
+    {
+        var processes = new HashSet<int>();
+        using var self = Process.GetCurrentProcess();
+        foreach (var p in Process.GetProcessesByName("T3 Code (Beta)").Concat(Process.GetProcessesByName("T3 Code")))
+        {
+            using (p)
+            {
+                try { if (p.SessionId == self.SessionId) processes.Add(p.Id); }
+                catch (InvalidOperationException) { }
+            }
+        }
+        nint result = 0;
+        EnumWindows((h, _) =>
+        {
+            if (!IsWindowVisible(h)) return true;
+            GetWindowThreadProcessId(h, out var pid);
+            if (!processes.Contains(pid) || !Native.GetWindowRect(h, out var r) || r.Right - r.Left < 360 || r.Bottom - r.Top < 250) return true;
+            result = h;
+            return false;
+        }, 0);
+        if (result == 0) throw new InvalidOperationException("Open the T3 Code desktop app.");
+        return result;
+    }
+    private sealed record Item(AutomationElement Element, ThreadRow Row, string Label);
+    private static Item[] Read(nint handle)
+    {
+        var root = AutomationElement.FromHandle(handle);
+        var request = new CacheRequest();
+        request.Add(AutomationElement.NameProperty);
+        request.Add(AutomationElement.ClassNameProperty);
+        using var cache = request.Activate();
+        var buttons = root.FindAll(TreeScope.Descendants, new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Button));
+        var items = new List<Item>();
+        foreach (AutomationElement b in buttons)
+        {
+            string style = b.Cached.ClassName;
+            if (!style.StartsWith("group/sidebar-row ", StringComparison.Ordinal)) continue;
+            string label = b.Cached.Name;
+            if (string.IsNullOrWhiteSpace(label)) continue;
+            items.Add(new(b, ThreadRow.Parse(label, style.Split(' ').Contains("bg-sidebar-row-active")), label));
+        }
+        return items.ToArray();
+    }
+    // Always run UI Automation off the WPF dispatcher. Chromium can take a moment
+    // to expose its tree after the first accessibility query.
+    private static Item[] Available(nint h, CancellationToken token)
+    {
+        var items = Read(h);
+        if (items.Length == 0) { Thread.Sleep(320); token.ThrowIfCancellationRequested(); items = Read(h); }
+        if (items.Length == 0) throw new InvalidOperationException("Expand T3’s sidebar to show threads.");
+        return items;
+    }
+    public static ThreadRow[] Snapshot(CancellationToken token) => Available(Desktop(), token).Select(x => x.Row).ToArray();
+
+    public static int Choose(ThreadRow[] rows, int delta, string? key, IReadOnlyList<string>? pins)
+    {
+        var choices = pins == null ? rows : pins.Select(p => rows.FirstOrDefault(x => x.Key == p)).OfType<ThreadRow>().ToArray();
+        if (choices.Length == 0) throw new InvalidOperationException("No pinned threads in T3’s sidebar.");
+        if (key == null)
+        {
+            int current = Array.FindIndex(choices, x => x.Active);
+            if (current < 0 && pins == null) throw new InvalidOperationException("Choose a thread in Sidekick first.");
+            key = choices[current < 0 ? (delta > 0 ? 0 : choices.Length - 1) : (current + delta + choices.Length) % choices.Length].Key;
+        }
+        int match = Array.FindIndex(rows, r => r.Key == key);
+        if (match < 0) throw new InvalidOperationException("Thread is outside T3’s sidebar.");
+        if (Array.FindLastIndex(rows, r => r.Key == key) != match) throw new InvalidOperationException("Two threads have the same name.");
+        return match;
+    }
+    public static ThreadRow[] Switch(int delta, string? key, string[]? pins, CancellationToken token)
+    {
+        nint window = Desktop();
+        var items = Available(window, token);
+        var rows = items.Select(x => x.Row).ToArray();
+        var pick = items[Choose(rows, delta, key, pins)];
+        if (pick.Row.Active) return rows;
+        if (!pick.Element.TryGetCurrentPattern(InvokePattern.Pattern, out var action) ||
+            pick.Element.Current.Name != pick.Label ||
+            !pick.Element.Current.ClassName.StartsWith("group/sidebar-row ", StringComparison.Ordinal))
+            throw new InvalidOperationException("T3 changed. Try again.");
+        token.ThrowIfCancellationRequested();
+        var before = Native.GetForegroundWindow();
+        ((InvokePattern)action).Invoke();
+        for (int i = 0; i < 7; i++)
+        {
+            Thread.Sleep(90);
+            token.ThrowIfCancellationRequested();
+            var after = Read(window);
+            if (before != window && Native.GetForegroundWindow() == window) throw new FocusChangedException();
+            if (after.Any(x => x.Row.Active && x.Row.Key == pick.Row.Key)) return after.Select(x => x.Row).ToArray();
+        }
+        throw new InvalidOperationException("T3 selection was not confirmed.");
+    }
+}
